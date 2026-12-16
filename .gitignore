@@ -35,4 +35,5 @@ token*.json
 *.ts
 *.wav
 *.flac
+*.opus
 *.srt

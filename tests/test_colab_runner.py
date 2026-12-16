@@ -7,25 +7,25 @@ from colab_runner import ColabConnectionLostError, ColabRunner, colab_session, w
 
 class ColabRunnerTests(TestCase):
     def test_win_to_wsl_path(self):
-        self.assertEqual(win_to_wsl_path(r"D:\Program\SS\Jav\test.mp4"), "/mnt/d/Program/SS/Jav/test.mp4")
-        self.assertEqual(win_to_wsl_path(r"C:\Users\CapCh\我的视频\ep 01.flac"), "/mnt/c/Users/CapCh/我的视频/ep 01.flac")
+        self.assertEqual(win_to_wsl_path(r"D:\Videos\test.mp4"), "/mnt/d/Videos/test.mp4")
+        self.assertEqual(win_to_wsl_path(r"C:\Users\demo\我的视频\ep 01.flac"), "/mnt/c/Users/demo/我的视频/ep 01.flac")
         self.assertEqual(win_to_wsl_path("/mnt/d/already/posix.py"), "/mnt/d/already/posix.py")
 
     def test_resolve_wsl_when_native_missing(self):
         runner = ColabRunner()
-        fake_probe = mock.Mock(returncode=0, stdout="/home/capch/.local/bin/colab\n", stderr="")
+        fake_probe = mock.Mock(returncode=0, stdout="/home/demo/.local/bin/colab\n", stderr="")
         with (
             mock.patch("colab_runner.shutil.which", side_effect=lambda name: "wsl" if name == "wsl" else None),
             mock.patch("colab_runner.os.name", "nt"),
             mock.patch("colab_runner.subprocess.run", return_value=fake_probe),
         ):
             prefix, uses_wsl = runner.resolve_prefix()
-        self.assertEqual(prefix, ["wsl", "--exec", "/home/capch/.local/bin/colab"])
+        self.assertEqual(prefix, ["wsl", "--exec", "/home/demo/.local/bin/colab"])
         self.assertTrue(uses_wsl)
 
     def test_exec_script_uses_timeout_zero_and_wsl_path(self):
         runner = ColabRunner()
-        runner._prefix = ["wsl", "--exec", "/home/capch/.local/bin/colab"]
+        runner._prefix = ["wsl", "--exec", "/home/demo/.local/bin/colab"]
         runner._uses_wsl = True
         captured = {}
 
@@ -36,7 +36,7 @@ class ColabRunnerTests(TestCase):
         with mock.patch.object(runner, "_run_streaming", side_effect=fake_stream):
             runner.exec_script(
                 "sess-1",
-                Path(r"D:\Program\SS\Jav\autosub-colab-cli\remote\colab_stt_worker.py"),
+                Path(r"D:\work\autosub-colab-cli\remote\colab_stt_worker.py"),
                 env={"AUTOSUB_STT_MODE": "batch"},
                 exec_timeout=0,
             )
@@ -48,7 +48,7 @@ class ColabRunnerTests(TestCase):
                 "-s",
                 "sess-1",
                 "-f",
-                "/mnt/d/Program/SS/Jav/autosub-colab-cli/remote/colab_stt_worker.py",
+                "/mnt/d/work/autosub-colab-cli/remote/colab_stt_worker.py",
                 "--timeout",
                 "0",
                 "--env",
