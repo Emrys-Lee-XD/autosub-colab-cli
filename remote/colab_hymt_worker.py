@@ -469,6 +469,11 @@ def translate_one_job(tokenizer, model, batch_dir: Path, job: dict, cfg: dict, s
 
 
 def main():
+    hf_home = os.environ.get("AUTOSUB_HF_HOME", "").strip()
+    if hf_home:
+        Path(hf_home).mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = hf_home
+        print(f"[colab-hymt] Using HF_HOME={hf_home}", flush=True)
     batch_dir = Path(os.environ["AUTOSUB_BATCH_DIR"])
     sync_timeout = float(os.environ.get("AUTOSUB_DRIVE_SYNC_TIMEOUT", "300"))
     manifest_path = Path(os.environ.get("AUTOSUB_MANIFEST", str(batch_dir / "manifest.json")))

@@ -1,11 +1,13 @@
-"""Tests for config loading, CLI dry-run, and secret redaction."""
+"""Tests for config loading, CLI dry-run, secret redaction, opus extraction, and notebook syntax."""
+import ast
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, mock
 
+import audio_extract
 from config import DEFAULTS, load_settings
 from translation_config import TranslationConfig, redact
 
@@ -60,3 +62,36 @@ class CliAndConfigTests(TestCase):
             )
             self.assertEqual(res_vid.returncode, 0, res_vid.stderr)
             self.assertIn("Turbo pipeline", res_vid.stdout)
+
+    def test_bundled_notebook_valid_json_and_python_ast(self):
+        nb_path = ROOT / "notebooks" / "autosub_translator.ipynb"
+        self.assertTrue(nb_path.is_file())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 5)
+        for idx, cell in enumerate(code_cells):
+            ast.parse("".join(cell.get("source", [])), filename=f"cell_{idx}.py")
+
+    def test_audio_extract_opus_command_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vid = root / "clip.mp4"
+            vid.write_bytes(b"fake-video")
+            captured = {}
+
+            def fake_run(cmd, capture_output=True, text=True):
+                captured["cmd"] = cmd
+                tmp_out = Path(cmd[-1])
+                tmp_out.write_bytes(b"OggS-fake-opus")
+                return mock.Mock(returncode=0, stderr="")
+
+            with (
+                mock.patch("audio_extract.shutil.which", return_value="ffmpeg"),
+                mock.patch("audio_extract.subprocess.run", side_effect=fake_run),
+                mock.patch("audio_extract.subprocess.check_output", return_value="opus\n48000\n1\n"),
+            ):
+                out = audio_extract.extract_audio(vid, root / "out", audio_format="opus")
+                self.assertTrue(audio_extract.valid_audio(out))
+
+            self.assertEqual(out.suffix, ".opus")
+            self.assertIn("libopus", captured["cmd"])

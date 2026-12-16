@@ -186,6 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--session_name", default="", help="explicit Colab session name")
     ap.add_argument("--colab_cmd", default="", help="explicit colab CLI executable path")
     ap.add_argument("--wsl_distro", default="", help="WSL distro name on Windows if multiple exist")
+    ap.add_argument("--hf_cache_dir", default="", help="optional Colab/Drive HF_HOME path for model weights")
     ap.add_argument("--colab_stt_timeout_seconds", type=non_negative_int, default=0)
     ap.add_argument("--colab_translate_timeout_seconds", type=non_negative_int, default=0)
 

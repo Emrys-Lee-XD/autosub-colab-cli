@@ -204,6 +204,9 @@ class BatchColabScheduler:
                         "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
                         "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
                     }
+                    hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
+                    if hf_cache_dir:
+                        stt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
                     try:
                         self.runner.exec_script(
                             session,
@@ -271,6 +274,9 @@ class BatchColabScheduler:
                         "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
                         "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
                     }
+                    hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
+                    if hf_cache_dir:
+                        hymt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
                     hf_token = self.jobs[0].translation.api_key() if self.jobs else ""
                     if hf_token:
                         hymt_env["HF_TOKEN"] = hf_token
@@ -449,15 +455,19 @@ class CloudTurboColabScheduler:
                                     "stt_status_rel": f"status/{job.job_id}.stt.json",
                                 },
                             }
+                            stt_env = {
+                                "AUTOSUB_STT_MODE": "single",
+                                "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
+                                "AUTOSUB_JOB_JSON": json.dumps(payload, ensure_ascii=False),
+                                "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
+                            }
+                            hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
+                            if hf_cache_dir:
+                                stt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
                             self.runner.exec_script(
                                 session,
                                 stt_script,
-                                env={
-                                    "AUTOSUB_STT_MODE": "single",
-                                    "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
-                                    "AUTOSUB_JOB_JSON": json.dumps(payload, ensure_ascii=False),
-                                    "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
-                                },
+                                env=stt_env,
                                 exec_timeout=float(getattr(self.args, "colab_stt_timeout_seconds", 0)),
                             )
                             st = transport.read_remote_json(f"status/{job.job_id}.stt.json", timeout=30)
@@ -536,15 +546,19 @@ class CloudTurboColabScheduler:
                     "stt_status_rel": f"status/{job.job_id}.stt.json",
                 },
             }
+            stt_env = {
+                "AUTOSUB_STT_MODE": "single",
+                "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
+                "AUTOSUB_JOB_JSON": json.dumps(payload, ensure_ascii=False),
+                "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
+            }
+            hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
+            if hf_cache_dir:
+                stt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
             self.runner.exec_script(
                 session,
                 stt_script,
-                env={
-                    "AUTOSUB_STT_MODE": "single",
-                    "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
-                    "AUTOSUB_JOB_JSON": json.dumps(payload, ensure_ascii=False),
-                    "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
-                },
+                env=stt_env,
                 exec_timeout=float(getattr(self.args, "colab_stt_timeout_seconds", 0)),
             )
             st = transport.read_remote_json(f"status/{job.job_id}.stt.json", timeout=30)

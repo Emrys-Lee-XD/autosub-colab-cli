@@ -14,7 +14,7 @@ SETTINGS_PATH = ROOT / "config.json"
 GPU_CHOICES = ("L4", "T4", "A100", "H100", "G4", "CPU")
 TRANSPORT_CHOICES = ("drive", "direct")
 DRIVE_BACKEND_CHOICES = ("auto", "mount", "api")
-AUDIO_FORMAT_CHOICES = ("flac", "wav")
+AUDIO_FORMAT_CHOICES = ("opus", "flac", "wav")
 
 DEFAULTS = dict(
     input="",
@@ -34,6 +34,7 @@ DEFAULTS = dict(
     session_name="",
     colab_cmd="",
     wsl_distro="",
+    hf_cache_dir="",
     colab_setup_timeout_seconds="900",
     colab_stt_timeout_seconds="0",
     colab_translate_timeout_seconds="0",

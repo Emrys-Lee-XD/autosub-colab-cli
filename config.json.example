@@ -16,6 +16,7 @@
   "session_name": "",
   "colab_cmd": "",
   "wsl_distro": "",
+  "hf_cache_dir": "",
 
   "transport": "drive",
   "drive_backend": "auto",

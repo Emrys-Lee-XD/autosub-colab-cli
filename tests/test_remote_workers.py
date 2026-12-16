@@ -42,6 +42,8 @@ class RemoteWorkersTests(TestCase):
                 ]
                 return iter(segs), SimpleNamespace(language="ja", duration=5.0)
 
+        fake_ct2 = types.ModuleType("ctranslate2")
+        fake_ct2.get_cuda_device_count = lambda: 0
         fake_fw = types.ModuleType("faster_whisper")
         fake_fw.WhisperModel = FakeWhisperModel
         fake_torch = types.ModuleType("torch")
@@ -98,7 +100,7 @@ class RemoteWorkersTests(TestCase):
                 "AUTOSUB_DRIVE_SYNC_TIMEOUT": "10",
             }
             with (
-                mock.patch.dict(sys.modules, {"faster_whisper": fake_fw, "torch": fake_torch}),
+                mock.patch.dict(sys.modules, {"ctranslate2": fake_ct2, "faster_whisper": fake_fw, "torch": fake_torch}),
                 mock.patch.dict(os.environ, env, clear=False),
             ):
                 stt.main()
@@ -201,3 +203,29 @@ class RemoteWorkersTests(TestCase):
             self.assertIn("Bye\n再见", out_text)
             # Checkpoint removed upon completion
             self.assertFalse((batch_dir / "checkpoints" / "j1.hymt.part.json").exists())
+
+    def test_stt_ensure_cuda12_runtime_installs_missing_libs(self):
+        stt = _load_remote_module("colab_stt_worker")
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp)
+            cublas = sp / "nvidia" / "cublas" / "lib"
+            cudnn = sp / "nvidia" / "cudnn" / "lib"
+            fake_ct2 = types.SimpleNamespace(get_cuda_device_count=lambda: 1)
+
+            def fake_subproc(cmd, check=False):
+                cublas.mkdir(parents=True, exist_ok=True)
+                cudnn.mkdir(parents=True, exist_ok=True)
+                (cublas / "libcublas.so.12").write_bytes(b"so")
+                (cudnn / "libcudnn.so.9").write_bytes(b"so")
+                return mock.Mock(returncode=0)
+
+            with (
+                mock.patch.dict(sys.modules, {"ctranslate2": fake_ct2}),
+                mock.patch("site.getsitepackages", return_value=[str(sp)]),
+                mock.patch("ctypes.CDLL") as mocked_cdll,
+                mock.patch.object(stt.subprocess, "run", side_effect=fake_subproc) as mocked_run,
+            ):
+                stt.ensure_cuda12_runtime()
+
+            mocked_run.assert_called()
+            self.assertEqual(mocked_cdll.call_count, 2)

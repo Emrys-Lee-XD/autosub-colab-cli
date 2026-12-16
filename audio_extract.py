@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local FFmpeg audio extraction to 16 kHz mono FLAC or PCM WAV."""
+"""Local FFmpeg audio extraction to 16 kHz mono Opus, FLAC, or PCM WAV."""
 import argparse
 import os
 import shutil
@@ -19,7 +19,8 @@ def valid_audio(path: Path) -> bool:
     path = Path(path)
     if not path.is_file() or path.stat().st_size == 0:
         return False
-    if path.suffix.lower() == ".wav":
+    suffix = path.suffix.lower()
+    if suffix == ".wav":
         try:
             with wave.open(str(path), "rb") as stream:
                 if not (
@@ -41,7 +42,11 @@ def valid_audio(path: Path) -> bool:
         ]
         try:
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()
-            return len(out) >= 3 and out[1] == "16000" and out[2] == "1"
+            if len(out) < 3:
+                return False
+            if suffix == ".opus":
+                return out[0] == "opus" and out[2] == "1"
+            return out[1] == "16000" and out[2] == "1"
         except Exception:
             return False
     return True
@@ -52,7 +57,7 @@ def extract_audio(video: Path, out_dir: Path, *, audio_format: str = "flac", tar
     video = Path(video).resolve()
     if not video.is_file():
         raise FileNotFoundError(f"Video file not found: {video}")
-    if audio_format not in ("flac", "wav"):
+    if audio_format not in ("opus", "flac", "wav"):
         raise ValueError(f"Unsupported audio format: {audio_format}")
 
     out_dir = Path(out_dir).resolve()
@@ -61,11 +66,13 @@ def extract_audio(video: Path, out_dir: Path, *, audio_format: str = "flac", tar
     out_path = out_dir / base_name
     tmp_path = out_dir / f".{out_path.stem}.{uuid.uuid4().hex}.tmp.{audio_format}"
 
-    codec_args = (
-        ["-c:a", "flac", "-compression_level", "5"]
-        if audio_format == "flac"
-        else ["-c:a", "pcm_s16le"]
-    )
+    if audio_format == "opus":
+        codec_args = ["-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "voip"]
+    elif audio_format == "flac":
+        codec_args = ["-c:a", "flac", "-compression_level", "5"]
+    else:
+        codec_args = ["-c:a", "pcm_s16le"]
+
     cmd = [
         "ffmpeg", "-y", "-i", str(video),
         "-vn", "-ac", "1", "-ar", "16000", *codec_args,
@@ -89,7 +96,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("video")
     ap.add_argument("--out_dir", default="")
-    ap.add_argument("--audio_format", choices=("flac", "wav"), default="flac")
+    ap.add_argument("--audio_format", choices=("opus", "flac", "wav"), default="flac")
     args = ap.parse_args()
     video = Path(args.video).resolve()
     out_dir = Path(args.out_dir).resolve() if args.out_dir else video.parent

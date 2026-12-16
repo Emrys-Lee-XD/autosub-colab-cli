@@ -2,11 +2,13 @@
 """Self-contained Colab Whisper STT worker (batch & resident single-job modes)."""
 from __future__ import annotations
 
+import ctypes
 import gc
 import hashlib
 import json
 import os
 import shutil
+import site
 import subprocess
 import sys
 import time
@@ -173,7 +175,58 @@ def detect_device_and_compute(requested_compute: str) -> tuple[str, str]:
     return device, compute_type
 
 
+def _find_cu12_lib_dirs() -> list[str]:
+    dirs: list[str] = []
+    for sp in site.getsitepackages():
+        for sub in ("nvidia/cublas/lib", "nvidia/cudnn/lib", "nvidia/cuda_runtime/lib"):
+            cand = Path(sp) / sub
+            if cand.is_dir() and str(cand) not in dirs:
+                dirs.append(str(cand))
+    return dirs
+
+
+def _has_lib(dirs: list[str], filename: str) -> bool:
+    return any((Path(d) / filename).exists() for d in dirs)
+
+
+def ensure_cuda12_runtime() -> None:
+    """Register CUDA 12 cuBLAS/cuDNN libraries required by ctranslate2 on Colab CUDA 13."""
+    import ctranslate2
+
+    if ctranslate2.get_cuda_device_count() <= 0:
+        return
+    cu12_dirs = _find_cu12_lib_dirs()
+    if not (_has_lib(cu12_dirs, "libcublas.so.12") and _has_lib(cu12_dirs, "libcudnn.so.9")):
+        print("[colab-stt] Installing CUDA 12 runtime libs (nvidia-cublas-cu12, nvidia-cudnn-cu12)...", flush=True)
+        installer = shutil.which("uv")
+        if installer:
+            cmd = [installer, "pip", "install", "--system", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+        subprocess.run(cmd, check=True)
+        cu12_dirs = _find_cu12_lib_dirs()
+    if cu12_dirs:
+        try:
+            Path("/etc/ld.so.conf.d/colab-cu12.conf").write_text("\n".join(cu12_dirs) + "\n", encoding="utf-8")
+            subprocess.run(["ldconfig"], check=False)
+        except OSError:
+            pass
+        cur_ld = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
+        os.environ["LD_LIBRARY_PATH"] = ":".join(cu12_dirs + [p for p in cur_ld if p not in cu12_dirs])
+    try:
+        ctypes.CDLL("libcublas.so.12")
+        ctypes.CDLL("libcudnn.so.9")
+        print("[colab-stt] CUDA 12 runtime libs OK: libcublas.so.12, libcudnn.so.9", flush=True)
+    except OSError as exc:
+        print(f"[colab-stt] Warning: CUDA 12 preload note: {exc}", flush=True)
+
+
 def get_or_load_whisper(model_size: str, compute_type: str):
+    hf_home = os.environ.get("AUTOSUB_HF_HOME", "").strip()
+    if hf_home:
+        Path(hf_home).mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = hf_home
+
     state = globals().get("_AUTOSUB_WHISPER_STATE")
     device, resolved_compute = detect_device_and_compute(compute_type)
     key = (model_size, device, resolved_compute)
@@ -183,6 +236,8 @@ def get_or_load_whisper(model_size: str, compute_type: str):
 
     unload_whisper()
     ensure_faster_whisper()
+    if device == "cuda":
+        ensure_cuda12_runtime()
     from faster_whisper import WhisperModel
 
     print(f"[colab-stt] Loading Whisper model {model_size} on {device} ({resolved_compute})...", flush=True)

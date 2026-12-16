@@ -6,11 +6,13 @@
 
 ### 1. Colab 本地大模型分批模式（`--translation_provider colab_hymt`，默认）
 适合使用开源翻译大模型（默认 `tencent/Hy-MT3-7B`）进行零 API 费用翻译：
-1. **本地提取音频**：FFmpeg 将所有待处理视频转为 16 kHz 单声道 FLAC（体积约为 WAV 的 1/6，也可设 `--audio_format wav`）。
+1. **本地提取音频**：FFmpeg 将所有待处理视频转为 16 kHz 单声道 FLAC（体积约为 WAV 的 1/6，也可设 `--audio_format opus` 超轻量或 `wav`）。
 2. **上传中转**：通过 Google Drive（自动识别本地 `Z:\我的云端硬盘` 或 Drive API）或 `--transport direct` 写入批次目录及 `manifest.json`。
-3. **Colab 批量语音识别**：单次启动 Colab GPU（默认 `L4` 24GB 显存），常驻加载 `faster-whisper`，依次完成全部音频识别并立即回传 `.source.<lang>.srt` 到本地，随后**显式卸载 Whisper 释放全部显存**。
-4. **Colab 批量大模型翻译**：在同一台 Colab 实例中加载 `tencent/Hy-MT3-7B`（L4/A100 自动原生 `bfloat16`，T4 等 <20GB 显存卡自动切换 4-bit NF4 量化），按批次 + 断点续传翻译全部字幕（若单批 JSON 解析失败自动回退逐条精确翻译）。
+3. **Colab 批量语音识别**：单次启动 Colab GPU（默认 `L4` 24GB 显存），自动补齐 CUDA 12 运行库并常驻加载 `faster-whisper`，依次完成全部音频识别并立即回传 `.source.<lang>.srt` 到本地，随后**显式卸载 Whisper 释放全部显存**。
+4. **Colab 批量大模型翻译**：在同一台 Colab 实例中加载 `tencent/Hy-MT3-7B`（L4/A100 自动原生 `bfloat16`，T4 等 <20GB 显存卡自动切换 4-bit NF4 量化；可通过 `--hf_cache_dir` 指定 Drive 持久化缓存），按批次 + 断点续传翻译全部字幕（若单批 JSON 解析失败自动回退逐条精确翻译）。
 5. **回传匹配与全量清理**：将译文回传至各视频原目录（支持嵌套子文件夹），完成时间戳与条数校验后写入 `.autosub_state.json`，**自动删除 Drive / Colab 中的所有中间文件与本地 `.autosub_work`**，并自动 `colab stop` 释放算力。
+
+> 仓库同时内置了可直接上传/打开的 Colab Notebook 模板：[notebooks/autosub_translator.ipynb](notebooks/autosub_translator.ipynb)（支持 `cloud_api` Turbo 与 `hy_mt3` 分批双引擎，以及可选清理过程文件）。
 
 ### 2. 云端 API + Turbo 模式（`--translation_provider gemini` / `openai_compatible`）
 适合使用 Gemini 或自定义 OpenAI 兼容 API（如 DeepSeek、Qwen、本地兼容网关）：

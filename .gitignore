@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .pytest_cache/
 .coverage
+backups/
 build/
 dist/
 *.egg-info/
