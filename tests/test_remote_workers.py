@@ -27,6 +27,7 @@ class RemoteWorkersTests(TestCase):
         stt.unload_whisper()
 
         created_models = []
+        seen_transcribe_opts = []
 
         class FakeWhisperModel:
             def __init__(self, model_size, device="cuda", compute_type="float16"):
@@ -34,6 +35,7 @@ class RemoteWorkersTests(TestCase):
                 created_models.append((model_size, device, compute_type))
 
             def transcribe(self, audio_path, **options):
+                seen_transcribe_opts.append(options)
                 segs = [
                     SimpleNamespace(start=0.0, end=1.2, text="Subtitles by"),
                     SimpleNamespace(start=1.3, end=2.5, text="こんにちは"),
@@ -119,6 +121,8 @@ class RemoteWorkersTests(TestCase):
             self.assertIn("こんにちは", srt1)
             self.assertIn("元気ですか", srt1)
             self.assertNotIn("Subtitles by", srt1)
+            self.assertEqual(seen_transcribe_opts[0]["vad_parameters"]["max_speech_duration_s"], 15.0)
+            self.assertEqual(seen_transcribe_opts[0]["vad_parameters"]["speech_pad_ms"], 250)
 
     def test_hymt_vram_auto_quantization(self):
         hymt = _load_remote_module("colab_hymt_worker")
@@ -147,7 +151,7 @@ class RemoteWorkersTests(TestCase):
             q, dtype = hymt.resolve_quantization_and_dtype("tencent/Hy-MT3-7B", "auto")
             self.assertEqual((q, dtype), ("4bit", "fp16"))
 
-    def test_hymt_batch_json_and_single_line_fallback(self):
+    def test_hymt_parallel_gpu_batching_bucketing_context_and_checkpoint_v2(self):
         hymt = _load_remote_module("colab_hymt_worker")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,15 +159,18 @@ class RemoteWorkersTests(TestCase):
             src = batch_dir / "source" / "j1.source.srt"
             src.parent.mkdir(parents=True)
             src.write_text(
-                "1\n00:00:00,000 --> 00:00:01,500\nHello\n\n"
-                "2\n00:00:02,000 --> 00:00:03,500\nWorld\n\n"
-                "3\n00:00:04,000 --> 00:00:05,500\nBye\n\n",
+                "1\n00:00:00,000 --> 00:00:01,500\nThis is a much longer sentence by Mike.\n\n"
+                "2\n00:00:02,000 --> 00:00:03,500\nHi\n\n"
+                "3\n00:00:04,000 --> 00:00:05,500\nBye now.\n\n",
                 encoding="utf-8",
             )
             cfg = {
                 "model": "tencent/Hy-MT3-7B",
+                "hymt_backend": "transformers",
                 "hymt_quantization": "auto",
                 "hymt_batch": 2,
+                "hymt_context_window": 1,
+                "hymt_glossary": [["Mike", "迈克"]],
                 "hymt_max_new_tokens": 512,
                 "hymt_temperature": 0.3,
                 "source_language": "en",
@@ -182,27 +189,99 @@ class RemoteWorkersTests(TestCase):
                 "translate_status_rel": "status/j1.translate.json",
             }
 
-            # First batch (2 lines) intentionally fails JSON twice -> triggers single-line fallback!
-            # Second batch (1 line) uses single-line prompt directly.
-            replies = iter([
-                "not json",
-                "still bad json",
-                "你好",
-                "世界",
-                "再见",
-            ])
+            # Verify partial v2 checkpoint resume: line 3 (idx=2) already translated; only lines 0 & 1 run
+            ckpt_path = batch_dir / "checkpoints" / "j1.hymt.part.json"
+            hymt.save_checkpoint(
+                ckpt_path,
+                [None, None, "待会儿见。"],
+                3,
+                job["source_sha256"],
+                "tencent/Hy-MT3-7B",
+                "zh-CN",
+                1,
+            )
 
-            with mock.patch.object(hymt, "generate_reply", side_effect=lambda *a, **kw: next(replies)):
+            seen_batches = []
+
+            def fake_gen_batch(tokenizer, model, prompts, *, max_new_tokens, temperature):
+                seen_batches.append(prompts)
+                # Length bucketing puts line 0 ("This is a much longer...") vs line 1 ("Hi")
+                out = []
+                for p in prompts:
+                    self.assertIn("Mike 翻译成 迈克", p)
+                    self.assertIn("【背景信息】", p)
+                    if "Hi" in p.split("*【待翻译文本】*")[-1]:
+                        out.append("嗨")
+                    else:
+                        out.append("这是迈克说的一句长话。")
+                return out
+
+            with mock.patch.object(hymt, "generate_batch_transformers", side_effect=fake_gen_batch):
                 res = hymt.translate_one_job(None, None, batch_dir, job, cfg, sync_timeout=5)
 
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["lines"], 3)
+            # Only 1 GPU batch of size 2 needed for the 2 remaining lines!
+            self.assertEqual(len(seen_batches), 1)
+            self.assertEqual(len(seen_batches[0]), 2)
             out_text = (batch_dir / "out" / "j1.translated.srt").read_text(encoding="utf-8")
-            self.assertIn("Hello\n你好", out_text)
-            self.assertIn("World\n世界", out_text)
-            self.assertIn("Bye\n再见", out_text)
-            # Checkpoint removed upon completion
-            self.assertFalse((batch_dir / "checkpoints" / "j1.hymt.part.json").exists())
+            self.assertIn("This is a much longer sentence by Mike.\n这是迈克说的一句长话。", out_text)
+            self.assertIn("Hi\n嗨", out_text)
+            self.assertIn("Bye now.\n待会儿见。", out_text)
+            self.assertFalse(ckpt_path.exists())
+
+    def test_hymt_generate_batch_uses_cache_and_full_eos_ids(self):
+        hymt = _load_remote_module("colab_hymt_worker")
+
+        class FakeTensor:
+            def __init__(self, rows, cols=3):
+                self.shape = (rows, cols)
+                self._rows = rows
+
+            def to(self, device):
+                return self
+
+            def __getitem__(self, item):
+                return [[10, 11] for _ in range(self._rows)]
+
+        class FakeTokenizer:
+            padding_side = "right"
+            pad_token_id = None
+            eos_token_id = 127960
+
+            def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+                return f"<chat>{messages[0]['content']}</chat>"
+
+            def __call__(self, texts, return_tensors="pt", padding=True):
+                return {"input_ids": FakeTensor(len(texts), 5)}
+
+            def batch_decode(self, seqs, skip_special_tokens=True):
+                return [f"译文{i}" for i in range(len(seqs))]
+
+        captured_kwargs = {}
+
+        class FakeModel:
+            device = "cuda:0"
+            generation_config = types.SimpleNamespace(eos_token_id=[127960, 127967], pad_token_id=127961)
+            config = types.SimpleNamespace(eos_token_id=127960, pad_token_id=127961)
+
+            def generate(self, **kwargs):
+                captured_kwargs.update(kwargs)
+                return FakeTensor(2, 8)
+
+        fake_torch = types.SimpleNamespace(
+            no_grad=lambda: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False),
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+        )
+        tok = FakeTokenizer()
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            out = hymt.generate_batch_transformers(tok, FakeModel(), ["p1", "p2"], max_new_tokens=128, temperature=0.3)
+
+        self.assertEqual(tok.padding_side, "left")
+        self.assertEqual(captured_kwargs["use_cache"], True)
+        self.assertEqual(captured_kwargs["eos_token_id"], [127960, 127967])
+        self.assertEqual(captured_kwargs["pad_token_id"], 127961)
+        self.assertEqual(out, ["译文0", "译文1"])
 
     def test_stt_ensure_cuda12_runtime_installs_missing_libs(self):
         stt = _load_remote_module("colab_stt_worker")

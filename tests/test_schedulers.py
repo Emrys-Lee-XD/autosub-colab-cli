@@ -59,7 +59,7 @@ class SchedulerTests(TestCase):
 
             events_order = []
 
-            def fake_extract(video, out_dir, *, audio_format="flac", target_name=""):
+            def fake_extract(video, out_dir, *, audio_format="flac", target_name="", **kw):
                 events_order.append(("extract", Path(video).name))
                 out = Path(out_dir) / (target_name or f"{Path(video).stem}.stt.{audio_format}")
                 out.write_bytes(b"fLaC-fake")
@@ -229,7 +229,7 @@ class SchedulerTests(TestCase):
                         "size": src_srt.stat().st_size,
                     }), encoding="utf-8")
 
-            def fake_extract(video, out_dir, *, audio_format="flac", target_name=""):
+            def fake_extract(video, out_dir, *, audio_format="flac", target_name="", **kw):
                 out = Path(out_dir) / (target_name or f"{Path(video).stem}.stt.{audio_format}")
                 out.write_bytes(b"fLaC-fake")
                 return out

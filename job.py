@@ -192,7 +192,8 @@ class ColabJob:
                 self.audio_file.unlink(missing_ok=True)
 
     def audio_identity(self):
-        return f"{self.audio_format}:16k:mono:{self.video_id.get('sample_sha256', '')}"
+        downmix = getattr(self.args, "downmix", "auto")
+        return f"{self.audio_format}:16k:mono:{downmix}:{self.video_id.get('sample_sha256', '')}"
 
     def audio_completed(self) -> bool:
         try:
@@ -223,6 +224,7 @@ class ColabJob:
             self.work_dir,
             audio_format=self.audio_format,
             target_name=self.audio_file.name,
+            downmix=getattr(self.args, "downmix", "auto"),
         )
         common.atomic_write_json(
             self.audio_proof,

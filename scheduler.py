@@ -21,6 +21,50 @@ from transport import create_transport
 TERMINAL_PHASES = {"complete", "no_text", "failed"}
 
 
+def parse_glossary(raw: str) -> list[list[str]]:
+    """Parse 'A=B,C=D' string or JSON/text glossary file into [[src, dst], ...]."""
+    raw = str(raw or "").strip()
+    if not raw:
+        return []
+    candidate = Path(raw).expanduser()
+    if candidate.is_file():
+        text = candidate.read_text(encoding="utf-8-sig").strip()
+        if candidate.suffix.lower() == ".json":
+            data = json.loads(text)
+            if isinstance(data, dict):
+                return [[str(k).strip(), str(v).strip()] for k, v in data.items() if str(k).strip() and str(v).strip()]
+            raise ValueError("Glossary JSON must be an object mapping source -> target")
+        pairs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            src, dst = line.split("=", 1)
+            if src.strip() and dst.strip():
+                pairs.append([src.strip(), dst.strip()])
+        return pairs
+    pairs = []
+    for item in raw.replace(";", ",").split(","):
+        if "=" in item:
+            src, dst = item.split("=", 1)
+            if src.strip() and dst.strip():
+                pairs.append([src.strip(), dst.strip()])
+    return pairs
+
+
+def _build_stt_config(args) -> dict:
+    return {
+        "whisper_model": args.whisper_model,
+        "compute_type": args.compute_type,
+        "source_language": args.source_language,
+        "hallucination_filter": args.hallucination_filter,
+        "dedupe_window_seconds": float(args.dedupe_window_seconds),
+        "vad_max_speech_seconds": float(getattr(args, "vad_max_speech_seconds", 15.0)),
+        "vad_speech_pad_ms": int(getattr(args, "vad_speech_pad_ms", 250)),
+        "initial_prompt": args.initial_prompt,
+    }
+
+
 def _build_jobs(videos, args, script_dir, store, checkpoint_dir):
     jobs = []
     initial_failures = 0
@@ -74,20 +118,16 @@ class BatchColabScheduler:
         return explicit or f"autosub-{self.batch_id[-6:]}"
 
     def _stt_config(self):
-        return {
-            "whisper_model": self.args.whisper_model,
-            "compute_type": self.args.compute_type,
-            "source_language": self.args.source_language,
-            "hallucination_filter": self.args.hallucination_filter,
-            "dedupe_window_seconds": float(self.args.dedupe_window_seconds),
-            "initial_prompt": self.args.initial_prompt,
-        }
+        return _build_stt_config(self.args)
 
     def _hymt_config(self):
         return {
             "model": self.args.model,
+            "hymt_backend": getattr(self.args, "hymt_backend", "transformers"),
             "hymt_quantization": getattr(self.args, "hymt_quantization", "auto"),
-            "hymt_batch": int(getattr(self.args, "hymt_batch", 12)),
+            "hymt_batch": int(getattr(self.args, "hymt_batch", 24)),
+            "hymt_context_window": int(getattr(self.args, "hymt_context_window", 2)),
+            "hymt_glossary": parse_glossary(getattr(self.args, "hymt_glossary", "")),
             "hymt_max_new_tokens": int(getattr(self.args, "hymt_max_new_tokens", 4096)),
             "hymt_temperature": float(getattr(self.args, "hymt_temperature", 0.3)),
             "source_language": self.args.source_language,
@@ -371,14 +411,7 @@ class CloudTurboColabScheduler:
         return explicit or f"autosub-{self.batch_id[-6:]}"
 
     def _stt_config(self):
-        return {
-            "whisper_model": self.args.whisper_model,
-            "compute_type": self.args.compute_type,
-            "source_language": self.args.source_language,
-            "hallucination_filter": self.args.hallucination_filter,
-            "dedupe_window_seconds": float(self.args.dedupe_window_seconds),
-            "initial_prompt": self.args.initial_prompt,
-        }
+        return _build_stt_config(self.args)
 
     def _translate_one_local(self, job: ColabJob):
         def _log(line):

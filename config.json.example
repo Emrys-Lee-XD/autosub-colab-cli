@@ -28,16 +28,22 @@
   "drive_token_path": "",
 
   "audio_format": "flac",
+  "downmix": "auto",
   "whisper_model": "large-v3",
   "compute_type": "float16",
   "hallucination_filter": "off",
   "dedupe_window_seconds": 0.1,
+  "vad_max_speech_seconds": 15.0,
+  "vad_speech_pad_ms": 250,
   "initial_prompt": "",
 
   "translation_provider": "colab_hymt",
   "model": "tencent/Hy-MT3-7B",
+  "hymt_backend": "transformers",
   "hymt_quantization": "auto",
-  "hymt_batch": 12,
+  "hymt_batch": 24,
+  "hymt_context_window": 2,
+  "hymt_glossary": "",
   "hymt_max_new_tokens": 4096,
   "hymt_temperature": 0.3,
 

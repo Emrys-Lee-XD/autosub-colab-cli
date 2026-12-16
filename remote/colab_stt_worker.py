@@ -306,13 +306,17 @@ def transcribe_job(model, batch_dir: Path, job: dict, config: dict, sync_timeout
             expected_size=int(job.get("audio_size", 0) or 0),
             timeout=sync_timeout,
         )
+        max_speech_sec = float(config.get("vad_max_speech_seconds", 15.0))
+        speech_pad_ms = int(config.get("vad_speech_pad_ms", 250))
+        vad_threshold = float(config.get("vad_threshold", 0.35))
         options = dict(
             vad_filter=True,
             vad_parameters=dict(
-                threshold=0.3,
+                threshold=vad_threshold,
                 min_speech_duration_ms=200,
-                min_silence_duration_ms=500,
-                speech_pad_ms=800,
+                min_silence_duration_ms=350,
+                speech_pad_ms=speech_pad_ms,
+                max_speech_duration_s=max_speech_sec,
             ),
             beam_size=5,
             word_timestamps=False,
@@ -328,7 +332,7 @@ def transcribe_job(model, batch_dir: Path, job: dict, config: dict, sync_timeout
         t0 = time.monotonic()
         segments, info = model.transcribe(str(audio_path), **options)
         results = []
-        hallucinations = duplicates = 0
+        hallucinations = duplicates = long_segments = 0
         last_report = 0.0
         h_filter = config.get("hallucination_filter", "off")
         dedupe_win = float(config.get("dedupe_window_seconds", 0.1))
@@ -338,14 +342,21 @@ def transcribe_job(model, batch_dir: Path, job: dict, config: dict, sync_timeout
             if is_hallucination(text, h_filter):
                 hallucinations += 1
                 continue
-            if results and is_near_duplicate(results[-1], text, seg.start, dedupe_win):
+            start = float(seg.start)
+            end = float(seg.end)
+            if end <= start:
+                end = start + 0.5
+            if (end - start) > max_speech_sec + 5.0:
+                long_segments += 1
+                end = start + max_speech_sec
+            if results and is_near_duplicate(results[-1], text, start, dedupe_win):
                 duplicates += 1
                 continue
-            results.append({"start": seg.start, "end": seg.end, "text": text})
+            results.append({"start": start, "end": end, "text": text})
             now = time.monotonic()
             if now - last_report >= 5.0 and getattr(info, "duration", 0):
-                pct = min(100, int(seg.end * 100 / info.duration))
-                print(f"[colab-stt]   {job.get('name', job_id)}: {seg.end:.1f}s / {info.duration:.1f}s ({pct}%)", flush=True)
+                pct = min(100, int(end * 100 / info.duration))
+                print(f"[colab-stt]   {job.get('name', job_id)}: {end:.1f}s / {info.duration:.1f}s ({pct}%)", flush=True)
                 last_report = now
             if index % 50 == 0:
                 gc.collect()
@@ -364,12 +375,13 @@ def transcribe_job(model, batch_dir: Path, job: dict, config: dict, sync_timeout
             "duration": getattr(info, "duration", 0.0),
             "hallucinations": hallucinations,
             "duplicates": duplicates,
+            "long_segments_capped": long_segments,
             "elapsed_seconds": round(time.monotonic() - t0, 2),
         }
         atomic_write_json(status_path, payload)
         print(
             f"[colab-stt] Done {job.get('name', job_id)}: status={status}, segments={len(results)}, "
-            f"lang={payload['language']}, elapsed={payload['elapsed_seconds']}s",
+            f"lang={payload['language']}, capped={long_segments}, elapsed={payload['elapsed_seconds']}s",
             flush=True,
         )
         return payload

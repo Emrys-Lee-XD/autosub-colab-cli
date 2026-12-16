@@ -201,17 +201,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Audio & Whisper
     ap.add_argument("--audio_format", choices=AUDIO_FORMAT_CHOICES, default="flac")
+    ap.add_argument("--downmix", choices=("auto", "center", "standard"), default="auto",
+                    help="5.1/7.1 cinema center-channel weighted downmix (auto/center/standard)")
     ap.add_argument("--whisper_model", default="large-v3")
     ap.add_argument("--compute_type", default="float16")
     ap.add_argument("--hallucination_filter", choices=("off", "conservative", "aggressive"), default="off")
     ap.add_argument("--dedupe_window_seconds", type=non_negative_float, default=0.1)
+    ap.add_argument("--vad_max_speech_seconds", type=positive_float, default=15.0)
+    ap.add_argument("--vad_speech_pad_ms", type=non_negative_int, default=250)
     ap.add_argument("--initial_prompt", default="")
 
     # Translation
     ap.add_argument("--translation_provider", choices=PROVIDERS, default="colab_hymt")
     ap.add_argument("--model", default=DEFAULT_HYMT_MODEL)
+    ap.add_argument("--hymt_backend", choices=("transformers", "vllm"), default="transformers")
     ap.add_argument("--hymt_quantization", choices=HYMT_QUANTIZATIONS, default="auto")
-    ap.add_argument("--hymt_batch", type=positive_int, default=12)
+    ap.add_argument("--hymt_batch", type=positive_int, default=24)
+    ap.add_argument("--hymt_context_window", type=non_negative_int, default=2)
+    ap.add_argument("--hymt_glossary", default="", help="comma-separated 'src=dst' pairs or path to glossary file")
     ap.add_argument("--hymt_max_new_tokens", type=positive_int, default=4096)
     ap.add_argument("--hymt_temperature", type=non_negative_float, default=0.3)
 
@@ -272,13 +279,14 @@ def main(argv=None):
     # Coerce stringified numbers from DEFAULTS to parser target types
     for num_key in (
         "retries", "colab_stt_timeout_seconds", "colab_translate_timeout_seconds",
-        "hymt_batch", "hymt_max_new_tokens", "batch", "translate_timeout_minutes", "audio_prefetch",
+        "vad_speech_pad_ms", "hymt_batch", "hymt_context_window", "hymt_max_new_tokens",
+        "batch", "translate_timeout_minutes", "audio_prefetch",
     ):
         if num_key in config_values:
             config_values[num_key] = int(config_values[num_key])
     for float_key in (
-        "drive_sync_timeout", "dedupe_window_seconds", "hymt_temperature",
-        "request_timeout_seconds", "sleep",
+        "drive_sync_timeout", "dedupe_window_seconds", "vad_max_speech_seconds",
+        "hymt_temperature", "request_timeout_seconds", "sleep",
     ):
         if float_key in config_values:
             config_values[float_key] = float(config_values[float_key])

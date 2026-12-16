@@ -88,7 +88,7 @@ def identity(data):
 
 def stt_identity(args):
     fields = {
-        "version": 1,
+        "version": 2,
         "mode": "colab_whisper",
         "language": getattr(args, "source_language", "auto"),
         "model": getattr(args, "whisper_model", "large-v3"),
@@ -97,6 +97,9 @@ def stt_identity(args):
         "dedupe_window_seconds": getattr(args, "dedupe_window_seconds", 0.1),
         "initial_prompt": getattr(args, "initial_prompt", ""),
         "audio_format": getattr(args, "audio_format", "flac"),
+        "downmix": getattr(args, "downmix", "auto"),
+        "vad_max_speech_seconds": float(getattr(args, "vad_max_speech_seconds", 15.0)),
+        "vad_speech_pad_ms": int(getattr(args, "vad_speech_pad_ms", 250)),
     }
     return identity(fields)
 

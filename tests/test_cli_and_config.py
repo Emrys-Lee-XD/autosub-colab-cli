@@ -88,10 +88,38 @@ class CliAndConfigTests(TestCase):
             with (
                 mock.patch("audio_extract.shutil.which", return_value="ffmpeg"),
                 mock.patch("audio_extract.subprocess.run", side_effect=fake_run),
-                mock.patch("audio_extract.subprocess.check_output", return_value="opus\n48000\n1\n"),
+                mock.patch(
+                    "audio_extract.subprocess.check_output",
+                    side_effect=["6\n5.1\n", "opus\n48000\n1\n", "opus\n48000\n1\n"],
+                ),
             ):
-                out = audio_extract.extract_audio(vid, root / "out", audio_format="opus")
+                out = audio_extract.extract_audio(vid, root / "out", audio_format="opus", downmix="auto")
                 self.assertTrue(audio_extract.valid_audio(out))
 
             self.assertEqual(out.suffix, ".opus")
             self.assertIn("libopus", captured["cmd"])
+            self.assertIn("-map", captured["cmd"])
+            self.assertTrue(any("0.70*FC" in str(arg) for arg in captured["cmd"]))
+
+    def test_audio_extract_stereo_uses_standard_ac1_and_parse_glossary(self):
+        from scheduler import parse_glossary
+        self.assertEqual(parse_glossary("Mike=迈克, Stan=斯坦"), [["Mike", "迈克"], ["Stan", "斯坦"]])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vid = root / "stereo.mp4"
+            vid.write_bytes(b"fake-video")
+            captured = {}
+
+            def fake_run(cmd, capture_output=True, text=True):
+                captured["cmd"] = cmd
+                Path(cmd[-1]).write_bytes(b"OggS-fake-opus")
+                return mock.Mock(returncode=0, stderr="")
+
+            with (
+                mock.patch("audio_extract.shutil.which", return_value="ffmpeg"),
+                mock.patch("audio_extract.subprocess.run", side_effect=fake_run),
+                mock.patch("audio_extract.subprocess.check_output", side_effect=["2\nstereo\n", "opus\n48000\n1\n"]),
+            ):
+                audio_extract.extract_audio(vid, root / "out", audio_format="opus", downmix="auto")
+            self.assertIn("-ac", captured["cmd"])
+            self.assertFalse(any("0.70*FC" in str(arg) for arg in captured["cmd"]))
