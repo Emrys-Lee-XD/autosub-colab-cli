@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -189,32 +192,31 @@ def _version_tuple(ver: str) -> tuple[int, ...]:
 def ensure_hymt_dependencies(need_bnb: bool) -> None:
     need_install: list[str] = []
     try:
-        import transformers
-        if _version_tuple(getattr(transformers, "__version__", "0")) < (5, 6, 0):
+        ver = importlib.metadata.version("transformers")
+        if _version_tuple(ver) < (5, 6, 0):
             need_install.append("transformers>=5.6.0")
-    except ImportError:
+    except importlib.metadata.PackageNotFoundError:
         need_install.append("transformers>=5.6.0")
 
     for pkg in ("accelerate", "sentencepiece"):
-        try:
-            __import__(pkg)
-        except ImportError:
+        if importlib.util.find_spec(pkg) is None:
             need_install.append(pkg)
 
-    if need_bnb:
-        try:
-            import bitsandbytes  # noqa: F401
-        except ImportError:
-            need_install.append("bitsandbytes")
+    if need_bnb and importlib.util.find_spec("bitsandbytes") is None:
+        need_install.append("bitsandbytes")
 
     if need_install:
-        print(f"[colab-hymt] Installing packages: {', '.join(need_install)}...", flush=True)
+        print(f"[colab-hymt] Installing/upgrading packages: {', '.join(need_install)}...", flush=True)
         installer = shutil.which("uv")
         if installer:
-            cmd = [installer, "pip", "install", "--system", "-q", *need_install]
+            cmd = [installer, "pip", "install", "--system", "-U", "-q", *need_install]
         else:
-            cmd = [sys.executable, "-m", "pip", "install", "-q", *need_install]
+            cmd = [sys.executable, "-m", "pip", "install", "-U", "-q", *need_install]
         subprocess.run(cmd, check=True)
+        for mod_name in list(sys.modules):
+            if mod_name == "transformers" or mod_name.startswith("transformers."):
+                sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
 
 
 def resolve_quantization_and_dtype(model_id: str, requested_quant: str):
@@ -310,6 +312,8 @@ def generate_reply(tokenizer, model, prompt: str, *, max_new_tokens: int, temper
             return_tensors="pt",
             return_dict=True,
         )
+        if not isinstance(inputs, dict) and not hasattr(inputs, "items"):
+            inputs = {"input_ids": inputs}
     else:
         inputs = tokenizer(prompt, return_tensors="pt")
 

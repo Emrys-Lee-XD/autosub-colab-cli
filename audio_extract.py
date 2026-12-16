@@ -75,7 +75,7 @@ def extract_audio(video: Path, out_dir: Path, *, audio_format: str = "flac", tar
 
     cmd = [
         "ffmpeg", "-y", "-i", str(video),
-        "-vn", "-ac", "1", "-ar", "16000", *codec_args,
+        "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", *codec_args,
         "-loglevel", "error",
         str(tmp_path),
     ]
