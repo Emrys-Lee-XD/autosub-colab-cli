@@ -2,6 +2,12 @@
 
 All notable changes to `autosub-colab-cli` are documented in this file.
 
+## [v0.1.1] - 2026-12-16
+
+### Fixed
+- **Windows Console Encoding (`common.py`)**: Prevent `UnicodeEncodeError` in `common.Log` on non-UTF-8 (`cp1252`) consoles by gracefully replacing unencodable characters when writing to `sys.stdout`.
+- **Tests (`tests/test_cli_and_config.py`)**: Added `test_log_handles_cp1252_stdout` regression test verifying fallback output on `cp1252` streams.
+
 ## [v0.1.0] - 2026-12-16
 
 ### Added
