@@ -1,0 +1,5 @@
+google-genai>=1.60,<2
+httpx>=0.28,<1
+certifi>=2026.10.23
+protobuf>=6.33.5,<7
+pyasn1>=0.6.5,<0.7

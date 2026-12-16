@@ -1,0 +1,306 @@
+"""Cross-platform wrapper around google-colab-cli (`colab`), supporting native and WSL execution."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable, Optional, Sequence
+
+import common
+from translation_config import redact
+
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+def win_to_wsl_path(path: Path | str) -> str:
+    raw = str(path)
+    if raw.startswith("/"):
+        return raw
+    resolved = str(Path(raw).resolve()) if not _WIN_DRIVE_RE.match(raw) else raw
+    match = _WIN_DRIVE_RE.match(resolved)
+    if not match:
+        return resolved.replace("\\", "/")
+    drive = match.group(1).lower()
+    rest = match.group(2).replace("\\", "/")
+    return f"/mnt/{drive}/{rest}"
+
+
+def _clean_output(text: str) -> str:
+    return redact((text or "").strip())
+
+
+class ColabRunner:
+    """Invokes `google-colab-cli` natively or via `wsl --exec` on Windows."""
+
+    def __init__(self, *, colab_cmd: str = "", wsl_distro: str = "", scratch_dir: Optional[Path] = None):
+        self.explicit_cmd = colab_cmd.strip()
+        self.wsl_distro = wsl_distro.strip()
+        self.scratch_dir = Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "autosub-colab-scripts"
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        self._prefix: Optional[list[str]] = None
+        self._uses_wsl: Optional[bool] = None
+
+    def resolve_prefix(self) -> tuple[list[str], bool]:
+        if self._prefix is not None and self._uses_wsl is not None:
+            return list(self._prefix), self._uses_wsl
+
+        if self.explicit_cmd:
+            self._prefix = [self.explicit_cmd]
+            self._uses_wsl = False
+            return list(self._prefix), False
+
+        native = shutil.which("colab")
+        if native:
+            self._prefix = [native]
+            self._uses_wsl = False
+            return list(self._prefix), False
+
+        if os.name == "nt" and shutil.which("wsl"):
+            wsl_base = ["wsl"]
+            if self.wsl_distro:
+                wsl_base.extend(["-d", self.wsl_distro])
+            probe = subprocess.run(
+                [*wsl_base, "bash", "-lc", 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; command -v colab'],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            colab_path = (probe.stdout or "").strip().splitlines()
+            if probe.returncode == 0 and colab_path:
+                self._prefix = [*wsl_base, "--exec", colab_path[-1].strip()]
+                self._uses_wsl = True
+                return list(self._prefix), True
+
+        raise RuntimeError(
+            "未找到 `colab` CLI（本机 PATH 与 WSL 中均未找到）。"
+            "请先安装 `google-colab-cli` 并完成登录，或通过 --colab_cmd 指定路径。"
+        )
+
+    @property
+    def uses_wsl(self) -> bool:
+        _, uses_wsl = self.resolve_prefix()
+        return uses_wsl
+
+    def _local_arg(self, path: Path | str) -> str:
+        return win_to_wsl_path(path) if self.uses_wsl else str(Path(path).resolve())
+
+    def _build_cmd(self, *args: str) -> list[str]:
+        prefix, _ = self.resolve_prefix()
+        return [*prefix, *args]
+
+    def _run_capture(self, args: Sequence[str], *, timeout: Optional[float] = None) -> str:
+        cmd = self._build_cmd(*args)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        output = _clean_output((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else ""))
+        if proc.returncode != 0:
+            raise RuntimeError(f"colab 命令失败 ({proc.returncode}): {' '.join(args)}\n{output}".strip())
+        return output
+
+    def _run_streaming(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: Optional[float] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        cmd = self._build_cmd(*args)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        lines: list[str] = []
+
+        def reader():
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = redact(raw.rstrip("\r\n"))
+                lines.append(line)
+                if on_line:
+                    on_line(line)
+                else:
+                    print(f"   [colab] {line}", flush=True)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            code = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait(timeout=5)
+            thread.join(timeout=5)
+            raise RuntimeError(f"colab 命令超时 ({timeout}s): {' '.join(args)}") from exc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            thread.join(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+
+        if code != 0:
+            tail = "\n".join(lines[-20:])
+            raise RuntimeError(f"colab 执行失败 ({code}): {' '.join(args)}\n{tail}".strip())
+        return "\n".join(lines)
+
+    def version(self) -> str:
+        return self._run_capture(["version"], timeout=15)
+
+    def whoami(self) -> str:
+        return self._run_capture(["whoami"], timeout=15)
+
+    def usage(self) -> str:
+        return self._run_capture(["usage"], timeout=20)
+
+    def sessions(self) -> str:
+        return self._run_capture(["sessions"], timeout=20)
+
+    def new_session(self, session: str, *, gpu: str = "L4", high_mem: bool = False) -> str:
+        args = ["new", "-s", session]
+        gpu_norm = gpu.strip().upper()
+        if gpu_norm and gpu_norm != "CPU":
+            args.extend(["--gpu", gpu_norm])
+        if high_mem:
+            args.append("--high-mem")
+        return self._run_streaming(args, timeout=300)
+
+    def drivemount(self, session: str, mount_path: str = "/content/drive") -> None:
+        cmd = self._build_cmd("drivemount", "-s", session, mount_path)
+        common.Log.info("正在挂载 Google Drive（如弹出授权提示，请按终端提示完成确认）...")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError(f"colab drivemount 失败 ({proc.returncode})")
+
+    def install_packages(self, session: str, packages: Sequence[str], *, timeout: float = 900) -> str:
+        if not packages:
+            return ""
+        return self._run_streaming(["install", "-s", session, *packages], timeout=timeout)
+
+    def upload(self, session: str, local_path: Path, remote_path: str, *, timeout: float = 600) -> str:
+        src = self._local_arg(local_path)
+        return self._run_capture(["upload", "-s", session, src, remote_path], timeout=timeout)
+
+    def download(self, session: str, remote_path: str, local_path: Path, *, timeout: float = 600) -> str:
+        local_path = Path(local_path)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        dst = self._local_arg(local_path)
+        return self._run_capture(["download", "-s", session, remote_path, dst], timeout=timeout)
+
+    def rm(self, session: str, remote_path: str, *, timeout: float = 60) -> str:
+        return self._run_capture(["rm", "-s", session, remote_path], timeout=timeout)
+
+    def restart_kernel(self, session: str) -> str:
+        return self._run_capture(["restart-kernel", "-s", session], timeout=60)
+
+    def stop_session(self, session: str) -> str:
+        return self._run_capture(["stop", "-s", session], timeout=60)
+
+    def stop_all(self) -> str:
+        return self._run_capture(["stop", "--all"], timeout=60)
+
+    def exec_script(
+        self,
+        session: str,
+        local_script: Path,
+        *,
+        env: Optional[dict[str, str]] = None,
+        exec_timeout: float = 0,
+        wall_timeout: Optional[float] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        script_arg = self._local_arg(local_script)
+        args = ["exec", "-s", session, "-f", script_arg, "--timeout", str(exec_timeout)]
+        if env:
+            for key, value in env.items():
+                args.extend(["--env", f"{key}={value}"])
+        return self._run_streaming(args, timeout=wall_timeout, on_line=on_line)
+
+    def exec_code(
+        self,
+        session: str,
+        code: str,
+        *,
+        env: Optional[dict[str, str]] = None,
+        exec_timeout: float = 0,
+        wall_timeout: Optional[float] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        script = self.scratch_dir / f"exec_{uuid.uuid4().hex}.py"
+        try:
+            script.write_text(code, encoding="utf-8")
+            return self.exec_script(
+                session,
+                script,
+                env=env,
+                exec_timeout=exec_timeout,
+                wall_timeout=wall_timeout,
+                on_line=on_line,
+            )
+        finally:
+            script.unlink(missing_ok=True)
+
+
+@contextmanager
+def colab_session(
+    runner: ColabRunner,
+    session_name: str,
+    *,
+    gpu: str = "L4",
+    high_mem: bool = False,
+    keep_session: bool = False,
+):
+    """Allocate a Colab session and guarantee `stop_session` unless keep_session=True."""
+    created = False
+    interrupted = {"flag": False}
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+
+    def _on_signal(signum, frame):
+        interrupted["flag"] = True
+        raise KeyboardInterrupt(f"Signal {signum} received")
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, _on_signal)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, _on_signal)
+        common.Log.step(f"Provisioning Colab VM (session={session_name}, gpu={gpu})")
+        runner.new_session(session_name, gpu=gpu, high_mem=high_mem)
+        created = True
+        common.Log.success(f"Colab session ready: {session_name}")
+        yield session_name
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        if created and not keep_session:
+            try:
+                common.Log.info(f"Stopping Colab session to save compute units: {session_name}")
+                runner.stop_session(session_name)
+                common.Log.success(f"Colab session stopped: {session_name}")
+            except Exception as exc:
+                common.Log.warn(f"Failed to stop Colab session {session_name}: {exc}")
+        elif created and keep_session:
+            common.Log.warn(f"Keeping Colab session running as requested (--keep_session): {session_name}")

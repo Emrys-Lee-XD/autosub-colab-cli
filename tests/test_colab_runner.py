@@ -1,0 +1,83 @@
+"""Tests for colab_runner path translation, command building, and session teardown."""
+from pathlib import Path
+from unittest import TestCase, mock
+
+from colab_runner import ColabRunner, colab_session, win_to_wsl_path
+
+
+class ColabRunnerTests(TestCase):
+    def test_win_to_wsl_path(self):
+        self.assertEqual(win_to_wsl_path(r"D:\Program\SS\Jav\test.mp4"), "/mnt/d/Program/SS/Jav/test.mp4")
+        self.assertEqual(win_to_wsl_path(r"C:\Users\CapCh\我的视频\ep 01.flac"), "/mnt/c/Users/CapCh/我的视频/ep 01.flac")
+        self.assertEqual(win_to_wsl_path("/mnt/d/already/posix.py"), "/mnt/d/already/posix.py")
+
+    def test_resolve_wsl_when_native_missing(self):
+        runner = ColabRunner()
+        fake_probe = mock.Mock(returncode=0, stdout="/home/capch/.local/bin/colab\n", stderr="")
+        with (
+            mock.patch("colab_runner.shutil.which", side_effect=lambda name: "wsl" if name == "wsl" else None),
+            mock.patch("colab_runner.os.name", "nt"),
+            mock.patch("colab_runner.subprocess.run", return_value=fake_probe),
+        ):
+            prefix, uses_wsl = runner.resolve_prefix()
+        self.assertEqual(prefix, ["wsl", "--exec", "/home/capch/.local/bin/colab"])
+        self.assertTrue(uses_wsl)
+
+    def test_exec_script_uses_timeout_zero_and_wsl_path(self):
+        runner = ColabRunner()
+        runner._prefix = ["wsl", "--exec", "/home/capch/.local/bin/colab"]
+        runner._uses_wsl = True
+        captured = {}
+
+        def fake_stream(args, *, timeout=None, on_line=None):
+            captured["args"] = list(args)
+            return "ok"
+
+        with mock.patch.object(runner, "_run_streaming", side_effect=fake_stream):
+            runner.exec_script(
+                "sess-1",
+                Path(r"D:\Program\SS\Jav\autosub-colab-cli\remote\colab_stt_worker.py"),
+                env={"AUTOSUB_STT_MODE": "batch"},
+                exec_timeout=0,
+            )
+
+        self.assertEqual(
+            captured["args"],
+            [
+                "exec",
+                "-s",
+                "sess-1",
+                "-f",
+                "/mnt/d/Program/SS/Jav/autosub-colab-cli/remote/colab_stt_worker.py",
+                "--timeout",
+                "0",
+                "--env",
+                "AUTOSUB_STT_MODE=batch",
+            ],
+        )
+
+    def test_drivemount_inherits_stdio(self):
+        runner = ColabRunner(colab_cmd="colab")
+        with mock.patch("colab_runner.subprocess.run", return_value=mock.Mock(returncode=0)) as mocked_run:
+            runner.drivemount("sess-2", "/content/drive")
+        mocked_run.assert_called_once_with(["colab", "drivemount", "-s", "sess-2", "/content/drive"])
+
+    def test_colab_session_stops_on_exception_unless_keep(self):
+        runner = ColabRunner(colab_cmd="colab")
+        with (
+            mock.patch.object(runner, "new_session") as mocked_new,
+            mock.patch.object(runner, "stop_session") as mocked_stop,
+        ):
+            with self.assertRaises(RuntimeError):
+                with colab_session(runner, "s1", gpu="L4", keep_session=False):
+                    raise RuntimeError("boom")
+            mocked_new.assert_called_once_with("s1", gpu="L4", high_mem=False)
+            mocked_stop.assert_called_once_with("s1")
+
+        with (
+            mock.patch.object(runner, "new_session"),
+            mock.patch.object(runner, "stop_session") as mocked_stop2,
+        ):
+            with colab_session(runner, "s2", gpu="T4", keep_session=True):
+                pass
+            mocked_stop2.assert_not_called()
