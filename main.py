@@ -70,6 +70,13 @@ def non_negative_float(value: str) -> float:
     return parsed
 
 
+def unit_interval_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+        raise argparse.ArgumentTypeError("must be between 0.0 and 1.0")
+    return parsed
+
+
 def discover_inputs(inp: Path) -> list[Path]:
     if inp.is_dir():
         videos = sorted(p for p in inp.rglob("*") if p.is_file() and p.suffix.lower() in common.VIDEO_EXTS)
@@ -207,6 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compute_type", default="float16")
     ap.add_argument("--hallucination_filter", choices=("off", "conservative", "aggressive"), default="off")
     ap.add_argument("--dedupe_window_seconds", type=non_negative_float, default=0.1)
+    ap.add_argument("--vad_threshold", type=unit_interval_float, default=0.25)
     ap.add_argument("--vad_max_speech_seconds", type=positive_float, default=15.0)
     ap.add_argument("--vad_speech_pad_ms", type=non_negative_int, default=250)
     ap.add_argument("--initial_prompt", default="")
@@ -285,7 +293,7 @@ def main(argv=None):
         if num_key in config_values:
             config_values[num_key] = int(config_values[num_key])
     for float_key in (
-        "drive_sync_timeout", "dedupe_window_seconds", "vad_max_speech_seconds",
+        "drive_sync_timeout", "dedupe_window_seconds", "vad_threshold", "vad_max_speech_seconds",
         "hymt_temperature", "request_timeout_seconds", "sleep",
     ):
         if float_key in config_values:

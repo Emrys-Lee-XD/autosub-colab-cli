@@ -98,6 +98,7 @@ def stt_identity(args):
         "initial_prompt": getattr(args, "initial_prompt", ""),
         "audio_format": getattr(args, "audio_format", "flac"),
         "downmix": getattr(args, "downmix", "auto"),
+        "vad_threshold": float(getattr(args, "vad_threshold", 0.25)),
         "vad_max_speech_seconds": float(getattr(args, "vad_max_speech_seconds", 15.0)),
         "vad_speech_pad_ms": int(getattr(args, "vad_speech_pad_ms", 250)),
     }

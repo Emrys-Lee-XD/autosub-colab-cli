@@ -212,7 +212,7 @@ def _version_tuple(ver: str) -> tuple[int, ...]:
     return tuple(nums)
 
 
-def ensure_hymt_dependencies(need_bnb: bool, backend: str = "transformers") -> None:
+def ensure_hymt_dependencies(need_bnb: bool, backend: str = "transformers", model_id: str = "") -> None:
     need_install: list[str] = []
     try:
         ver = importlib.metadata.version("transformers")
@@ -227,6 +227,9 @@ def ensure_hymt_dependencies(need_bnb: bool, backend: str = "transformers") -> N
 
     if need_bnb and importlib.util.find_spec("bitsandbytes") is None:
         need_install.append("bitsandbytes")
+
+    if "FP8" in (model_id or "").upper() and importlib.util.find_spec("compressed_tensors") is None:
+        need_install.append("compressed-tensors")
 
     if backend == "vllm" and importlib.util.find_spec("vllm") is None:
         need_install.append("vllm")
@@ -278,7 +281,7 @@ def load_hymt_model(model_id: str, requested_quant: str, backend: str = "transfo
     import torch
 
     if backend == "vllm":
-        ensure_hymt_dependencies(False, backend="vllm")
+        ensure_hymt_dependencies(False, backend="vllm", model_id=model_id)
         from transformers import AutoTokenizer
         from vllm import LLM
 
@@ -300,7 +303,7 @@ def load_hymt_model(model_id: str, requested_quant: str, backend: str = "transfo
         and (torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)) < 20.0
         and "FP8" not in model_id.upper()
     )
-    ensure_hymt_dependencies(preliminary_bnb, backend="transformers")
+    ensure_hymt_dependencies(preliminary_bnb, backend="transformers", model_id=model_id)
 
     quant, dtype = resolve_quantization_and_dtype(model_id, requested_quant)
     from transformers import AutoModelForCausalLM, AutoTokenizer

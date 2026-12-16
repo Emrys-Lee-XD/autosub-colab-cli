@@ -110,7 +110,7 @@ def extract_audio(
         codec_args = ["-c:a", "pcm_s16le"]
 
     if should_center_downmix(video, downmix):
-        channel_args = ["-af", "pan=mono|c0=0.70*FC+0.15*FL+0.15*FR"]
+        channel_args = ["-af", "pan=mono|c0=0.50*FC+0.25*FL+0.25*FR"]
     else:
         channel_args = ["-ac", "1"]
 

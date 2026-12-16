@@ -123,6 +123,7 @@ class RemoteWorkersTests(TestCase):
             self.assertNotIn("Subtitles by", srt1)
             self.assertEqual(seen_transcribe_opts[0]["vad_parameters"]["max_speech_duration_s"], 15.0)
             self.assertEqual(seen_transcribe_opts[0]["vad_parameters"]["speech_pad_ms"], 250)
+            self.assertEqual(seen_transcribe_opts[0]["vad_parameters"]["threshold"], 0.25)
 
     def test_hymt_vram_auto_quantization(self):
         hymt = _load_remote_module("colab_hymt_worker")
@@ -321,3 +322,25 @@ class RemoteWorkersTests(TestCase):
             stt.patch_pyav_metadata_errors()
             res = fake_av.open("clip.opus", mode="r", metadata_errors="ignore")
         self.assertEqual(res, ("clip.opus", "r"))
+
+    def test_hymt_ensure_dependencies_installs_compressed_tensors_for_fp8(self):
+        hymt = _load_remote_module("colab_hymt_worker")
+        calls = []
+
+        def fake_find_spec(name):
+            return None if name == "compressed_tensors" else object()
+
+        def fake_run(cmd, check=False):
+            calls.append(cmd)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch("importlib.metadata.version", return_value="5.6.0"),
+            mock.patch("importlib.util.find_spec", side_effect=fake_find_spec),
+            mock.patch.object(hymt.shutil, "which", return_value=None),
+            mock.patch.object(hymt.subprocess, "run", side_effect=fake_run),
+        ):
+            hymt.ensure_hymt_dependencies(False, backend="transformers", model_id="tencent/Hy-MT3-7B-FP8")
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn("compressed-tensors", calls[0])

@@ -33,6 +33,7 @@
   "compute_type": "float16",
   "hallucination_filter": "off",
   "dedupe_window_seconds": 0.1,
+  "vad_threshold": 0.25,
   "vad_max_speech_seconds": 15.0,
   "vad_speech_pad_ms": 250,
   "initial_prompt": "",

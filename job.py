@@ -193,7 +193,7 @@ class ColabJob:
 
     def audio_identity(self):
         downmix = getattr(self.args, "downmix", "auto")
-        return f"{self.audio_format}:16k:mono:{downmix}:{self.video_id.get('sample_sha256', '')}"
+        return f"{self.audio_format}:16k:mono:{downmix}:v2:{self.video_id.get('sample_sha256', '')}"
 
     def audio_completed(self) -> bool:
         try:

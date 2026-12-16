@@ -308,7 +308,7 @@ def transcribe_job(model, batch_dir: Path, job: dict, config: dict, sync_timeout
         )
         max_speech_sec = float(config.get("vad_max_speech_seconds", 15.0))
         speech_pad_ms = int(config.get("vad_speech_pad_ms", 250))
-        vad_threshold = float(config.get("vad_threshold", 0.35))
+        vad_threshold = float(config.get("vad_threshold", 0.25))
         options = dict(
             vad_filter=True,
             vad_parameters=dict(

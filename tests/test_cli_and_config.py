@@ -99,7 +99,7 @@ class CliAndConfigTests(TestCase):
             self.assertEqual(out.suffix, ".opus")
             self.assertIn("libopus", captured["cmd"])
             self.assertIn("-map", captured["cmd"])
-            self.assertTrue(any("0.70*FC" in str(arg) for arg in captured["cmd"]))
+            self.assertTrue(any("0.50*FC+0.25*FL+0.25*FR" in str(arg) for arg in captured["cmd"]))
 
     def test_audio_extract_stereo_uses_standard_ac1_and_parse_glossary(self):
         from scheduler import parse_glossary
@@ -122,4 +122,18 @@ class CliAndConfigTests(TestCase):
             ):
                 audio_extract.extract_audio(vid, root / "out", audio_format="opus", downmix="auto")
             self.assertIn("-ac", captured["cmd"])
-            self.assertFalse(any("0.70*FC" in str(arg) for arg in captured["cmd"]))
+            self.assertFalse(any("0.50*FC" in str(arg) for arg in captured["cmd"]))
+
+    def test_vad_threshold_validation(self):
+        import config
+        import main
+
+        self.assertEqual(main.unit_interval_float("0.25"), 0.25)
+        with self.assertRaises(Exception):
+            main.unit_interval_float("1.5")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "bad.json"
+            cfg.write_text('{"vad_threshold": 1.2}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                config.load_settings(cfg)

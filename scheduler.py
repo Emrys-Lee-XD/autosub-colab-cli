@@ -59,6 +59,7 @@ def _build_stt_config(args) -> dict:
         "source_language": args.source_language,
         "hallucination_filter": args.hallucination_filter,
         "dedupe_window_seconds": float(args.dedupe_window_seconds),
+        "vad_threshold": float(getattr(args, "vad_threshold", 0.25)),
         "vad_max_speech_seconds": float(getattr(args, "vad_max_speech_seconds", 15.0)),
         "vad_speech_pad_ms": int(getattr(args, "vad_speech_pad_ms", 250)),
         "initial_prompt": args.initial_prompt,

@@ -54,6 +54,7 @@ DEFAULTS = dict(
     compute_type="float16",
     hallucination_filter="off",
     dedupe_window_seconds="0.1",
+    vad_threshold="0.25",
     vad_max_speech_seconds="15.0",
     vad_speech_pad_ms="250",
     initial_prompt="",
@@ -109,6 +110,7 @@ NUMBERS = {
     "colab_translate_timeout_seconds": (int, 0, "Colab 翻译超时"),
     "drive_sync_timeout": (float, 1, "Drive 同步超时"),
     "dedupe_window_seconds": (float, 0, "重复字幕时间窗口"),
+    "vad_threshold": (float, 0, "VAD 人声阈值"),
     "vad_max_speech_seconds": (float, 1, "VAD 最大单段时长"),
     "vad_speech_pad_ms": (int, 0, "VAD 首尾保留毫秒"),
     "hymt_batch": (int, 1, "Hy-MT 并行批大小"),
@@ -155,6 +157,8 @@ def load_settings(path=SETTINGS_PATH):
                 raise ValueError(f"{label} 需要有效数值。") from None
             if not math.isfinite(parsed) or parsed < minimum:
                 raise ValueError(f"{label} 必须为有限数值且不小于 {minimum:g}。")
+            if key == "vad_threshold" and parsed > 1.0:
+                raise ValueError(f"{label} 必须介于 0 和 1 之间。")
         values[key] = item
     provider = values["translation_provider"]
     if provider == "gemini" and ("model" not in saved or values["model"] in LEGACY_DEFAULT_MODELS):
