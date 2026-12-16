@@ -229,3 +229,16 @@ class RemoteWorkersTests(TestCase):
 
             mocked_run.assert_called()
             self.assertEqual(mocked_cdll.call_count, 2)
+
+    def test_stt_patch_pyav_metadata_errors(self):
+        stt = _load_remote_module("colab_stt_worker")
+
+        def strict_open(file, mode="r"):
+            return (file, mode)
+
+        fake_av = types.ModuleType("av")
+        fake_av.open = strict_open
+        with mock.patch.dict(sys.modules, {"av": fake_av}):
+            stt.patch_pyav_metadata_errors()
+            res = fake_av.open("clip.opus", mode="r", metadata_errors="ignore")
+        self.assertEqual(res, ("clip.opus", "r"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -145,6 +146,33 @@ def wait_for_file(path: Path, *, expected_sha256: str = "", expected_size: int =
     raise TimeoutError(f"Timed out waiting for synced file: {path}")
 
 
+def patch_pyav_metadata_errors() -> None:
+    """PyAV 19+ removed `metadata_errors` from `av.open`, which faster-whisper still passes."""
+    try:
+        import av
+    except ImportError:
+        return
+    orig_open = getattr(av, "open", None)
+    if orig_open is None or getattr(orig_open, "_autosub_patched", False):
+        return
+    try:
+        params = inspect.signature(orig_open).parameters
+        if "metadata_errors" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return
+    except (TypeError, ValueError):
+        return
+
+    def _compat_open(*args, **kwargs):
+        kwargs.pop("metadata_errors", None)
+        return orig_open(*args, **kwargs)
+
+    _compat_open._autosub_patched = True
+    av.open = _compat_open
+    print("[colab-stt] Applied PyAV metadata_errors compatibility shim.", flush=True)
+
+
 def ensure_faster_whisper():
     try:
         import faster_whisper  # noqa: F401
@@ -154,9 +182,9 @@ def ensure_faster_whisper():
     print("[colab-stt] Installing faster-whisper...", flush=True)
     installer = shutil.which("uv")
     if installer:
-        cmd = [installer, "pip", "install", "--system", "-q", "faster-whisper"]
+        cmd = [installer, "pip", "install", "--system", "-q", "faster-whisper", "av<19"]
     else:
-        cmd = [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"]
+        cmd = [sys.executable, "-m", "pip", "install", "-q", "faster-whisper", "av<19"]
     subprocess.run(cmd, check=True)
 
 
@@ -236,6 +264,7 @@ def get_or_load_whisper(model_size: str, compute_type: str):
 
     unload_whisper()
     ensure_faster_whisper()
+    patch_pyav_metadata_errors()
     if device == "cuda":
         ensure_cuda12_runtime()
     from faster_whisper import WhisperModel
