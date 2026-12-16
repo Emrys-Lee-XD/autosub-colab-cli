@@ -29,28 +29,38 @@ class Log:
     MAGENTA = "\033[95m"
 
     @staticmethod
+    def _emit(text: str) -> None:
+        out = sys.stdout
+        try:
+            print(text, file=out, flush=True)
+        except UnicodeEncodeError:
+            enc = getattr(out, "encoding", None) or "utf-8"
+            safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+            print(safe, file=out, flush=True)
+
+    @staticmethod
     def step(msg):
-        print(f"\n{Log.BOLD}{Log.CYAN}>> {msg}{Log.RESET}", flush=True)
+        Log._emit(f"\n{Log.BOLD}{Log.CYAN}>> {msg}{Log.RESET}")
 
     @staticmethod
     def info(msg):
-        print(f"   {msg}", flush=True)
+        Log._emit(f"   {msg}")
 
     @staticmethod
     def success(msg):
-        print(f"{Log.GREEN}   [OK] {msg}{Log.RESET}", flush=True)
+        Log._emit(f"{Log.GREEN}   [OK] {msg}{Log.RESET}")
 
     @staticmethod
     def warn(msg):
-        print(f"{Log.YELLOW}   [WARN] {msg}{Log.RESET}", flush=True)
+        Log._emit(f"{Log.YELLOW}   [WARN] {msg}{Log.RESET}")
 
     @staticmethod
     def error(msg):
-        print(f"{Log.RED}   [ERROR] {msg}{Log.RESET}", flush=True)
+        Log._emit(f"{Log.RED}   [ERROR] {msg}{Log.RESET}")
 
     @staticmethod
     def retry(msg):
-        print(f"{Log.MAGENTA}   [RETRY] {msg}{Log.RESET}", flush=True)
+        Log._emit(f"{Log.MAGENTA}   [RETRY] {msg}{Log.RESET}")
 
 
 if os.name == "nt" and sys.stdout.isatty():

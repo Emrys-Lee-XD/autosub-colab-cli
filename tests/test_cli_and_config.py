@@ -1,5 +1,6 @@
 """Tests for config loading, CLI dry-run, secret redaction, opus extraction, and notebook syntax."""
 import ast
+import io
 import json
 import subprocess
 import sys
@@ -137,3 +138,16 @@ class CliAndConfigTests(TestCase):
             cfg.write_text('{"vad_threshold": 1.2}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 config.load_settings(cfg)
+
+    def test_log_handles_cp1252_stdout(self):
+        import common
+
+        buf = io.BytesIO()
+        wrapper = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        with mock.patch("sys.stdout", wrapper):
+            common.Log.info("正在挂载 Google Drive（测试）...")
+            common.Log.warn("lost；4 秒后重试 (1/3)...")
+            wrapper.flush()
+        output = buf.getvalue().decode("cp1252")
+        self.assertIn("Google Drive", output)
+        self.assertIn("[WARN] lost", output)
