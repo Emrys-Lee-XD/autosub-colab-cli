@@ -2,7 +2,7 @@
 from pathlib import Path
 from unittest import TestCase, mock
 
-from colab_runner import ColabRunner, colab_session, win_to_wsl_path
+from colab_runner import ColabConnectionLostError, ColabRunner, colab_session, win_to_wsl_path
 
 
 class ColabRunnerTests(TestCase):
@@ -81,3 +81,21 @@ class ColabRunnerTests(TestCase):
             with colab_session(runner, "s2", gpu="T4", keep_session=True):
                 pass
             mocked_stop2.assert_not_called()
+
+    def test_exec_script_retries_on_connection_lost(self):
+        runner = ColabRunner(colab_cmd="colab")
+        calls = {"n": 0}
+
+        def flaky_stream(args, *, timeout=None, on_line=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ColabConnectionLostError("lost")
+            return "ok"
+
+        with (
+            mock.patch.object(runner, "_run_streaming", side_effect=flaky_stream),
+            mock.patch("colab_runner.time.sleep"),
+        ):
+            res = runner.exec_script("s1", Path("remote/colab_stt_worker.py"))
+        self.assertEqual(res, "ok")
+        self.assertEqual(calls["n"], 2)

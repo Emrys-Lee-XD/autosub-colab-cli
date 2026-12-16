@@ -8,6 +8,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +16,11 @@ from typing import Callable, Optional, Sequence
 
 import common
 from translation_config import redact
+
+
+class ColabConnectionLostError(RuntimeError):
+    """Raised when google-colab-cli reports WebSocket 'Connection was lost.'."""
+
 
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 
@@ -131,12 +137,15 @@ class ColabRunner:
             bufsize=1,
         )
         lines: list[str] = []
+        conn_lost = threading.Event()
 
         def reader():
             assert proc.stdout is not None
             for raw in proc.stdout:
                 line = redact(raw.rstrip("\r\n"))
                 lines.append(line)
+                if "RuntimeError: Connection was lost." in line:
+                    conn_lost.set()
                 if on_line:
                     on_line(line)
                 else:
@@ -144,13 +153,28 @@ class ColabRunner:
 
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
+        deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
         try:
-            code = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.wait(timeout=5)
-            thread.join(timeout=5)
-            raise RuntimeError(f"colab 命令超时 ({timeout}s): {' '.join(args)}") from exc
+            while True:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                slice_wait = 1.0 if remaining is None else min(1.0, remaining)
+                try:
+                    code = proc.wait(timeout=slice_wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    if conn_lost.is_set():
+                        # google-colab-cli leaves websocket ping threads alive after Connection was lost.
+                        time.sleep(2.0)
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        raise ColabConnectionLostError(
+                            f"colab WebSocket 连接中断（已终止挂起进程）: {' '.join(args)}"
+                        )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise RuntimeError(f"colab 命令超时 ({timeout}s): {' '.join(args)}")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -161,6 +185,8 @@ class ColabRunner:
 
         if code != 0:
             tail = "\n".join(lines[-20:])
+            if conn_lost.is_set():
+                raise ColabConnectionLostError(f"colab WebSocket 连接中断 ({code}): {' '.join(args)}\n{tail}".strip())
             raise RuntimeError(f"colab 执行失败 ({code}): {' '.join(args)}\n{tail}".strip())
         return "\n".join(lines)
 
@@ -228,13 +254,22 @@ class ColabRunner:
         exec_timeout: float = 0,
         wall_timeout: Optional[float] = None,
         on_line: Optional[Callable[[str], None]] = None,
+        retries: int = 3,
     ) -> str:
         script_arg = self._local_arg(local_script)
         args = ["exec", "-s", session, "-f", script_arg, "--timeout", str(exec_timeout)]
         if env:
             for key, value in env.items():
                 args.extend(["--env", f"{key}={value}"])
-        return self._run_streaming(args, timeout=wall_timeout, on_line=on_line)
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                return self._run_streaming(args, timeout=wall_timeout, on_line=on_line)
+            except ColabConnectionLostError as exc:
+                if attempt >= retries:
+                    raise
+                common.Log.warn(f"{exc}；4 秒后重试 ({attempt}/{retries})...")
+                time.sleep(4.0)
+        raise RuntimeError("Unreachable")
 
     def exec_code(
         self,
