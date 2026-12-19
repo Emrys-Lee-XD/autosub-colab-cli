@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -235,13 +236,38 @@ def ensure_hymt_dependencies(need_bnb: bool, backend: str = "transformers", mode
         need_install.append("vllm")
 
     if need_install:
-        print(f"[colab-hymt] Installing/upgrading packages: {', '.join(need_install)}...", flush=True)
-        installer = shutil.which("uv")
-        if installer:
-            cmd = [installer, "pip", "install", "--system", "-U", "-q", *need_install]
-        else:
-            cmd = [sys.executable, "-m", "pip", "install", "-U", "-q", *need_install]
-        subprocess.run(cmd, check=True)
+        print(f"[colab-hymt] Installing packages (preserving live torch): {', '.join(need_install)}...", flush=True)
+        constraint_lines = []
+        for pinned in ("torch", "torchvision", "torchaudio", "numpy"):
+            try:
+                ver = importlib.metadata.version(pinned)
+                constraint_lines.append(f"{pinned}=={ver}")
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        constraint_path: Path | None = None
+        c_args: list[str] = []
+        try:
+            if constraint_lines:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix="autosub_hymt_constraints_",
+                    suffix=".txt",
+                    delete=False,
+                ) as tmp_cf:
+                    tmp_cf.write("\n".join(constraint_lines) + "\n")
+                    constraint_path = Path(tmp_cf.name)
+                c_args = ["-c", str(constraint_path)]
+                print(f"[colab-hymt] Constraints: {', '.join(constraint_lines)}", flush=True)
+            installer = shutil.which("uv")
+            if installer:
+                cmd = [installer, "pip", "install", "--system", "-q", *c_args, *need_install]
+            else:
+                cmd = [sys.executable, "-m", "pip", "install", "-q", *c_args, *need_install]
+            subprocess.run(cmd, check=True)
+        finally:
+            if constraint_path is not None:
+                constraint_path.unlink(missing_ok=True)
         for mod_name in list(sys.modules):
             if mod_name == "transformers" or mod_name.startswith("transformers."):
                 sys.modules.pop(mod_name, None)
@@ -308,6 +334,13 @@ def load_hymt_model(model_id: str, requested_quant: str, backend: str = "transfo
     quant, dtype = resolve_quantization_and_dtype(model_id, requested_quant)
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    _vers = {}
+    for _pkg in ("torch", "transformers", "accelerate", "bitsandbytes"):
+        try:
+            _vers[_pkg] = importlib.metadata.version(_pkg)
+        except importlib.metadata.PackageNotFoundError:
+            _vers[_pkg] = "not-installed"
+    print(f"[colab-hymt] Versions: {_vers}", flush=True)
     print(f"[colab-hymt] Loading tokenizer & model {model_id}...", flush=True)
     t0 = time.monotonic()
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)

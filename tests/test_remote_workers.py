@@ -344,3 +344,51 @@ class RemoteWorkersTests(TestCase):
 
         self.assertEqual(len(calls), 1)
         self.assertIn("compressed-tensors", calls[0])
+
+    def test_hymt_ensure_dependencies_pins_live_torch_without_upgrade_flag(self):
+        hymt = _load_remote_module("colab_hymt_worker")
+        calls = []
+        captured_constraints = []
+        constraint_paths = []
+        versions = {
+            "transformers": "5.6.0",
+            "torch": "2.14.1+cu130",
+            "numpy": "2.1.0",
+        }
+
+        def fake_version(name):
+            if name in versions:
+                return versions[name]
+            raise importlib.metadata.PackageNotFoundError(name)
+
+        def fake_find_spec(name):
+            return None if name == "bitsandbytes" else object()
+
+        def fake_run(cmd, check=False):
+            calls.append(cmd)
+            if "-c" in cmd:
+                cpath = Path(cmd[cmd.index("-c") + 1])
+                constraint_paths.append(cpath)
+                captured_constraints.append(cpath.read_text(encoding="utf-8"))
+            return mock.Mock(returncode=0)
+
+        import importlib.metadata
+
+        with (
+            mock.patch("importlib.metadata.version", side_effect=fake_version),
+            mock.patch("importlib.util.find_spec", side_effect=fake_find_spec),
+            mock.patch.object(hymt.shutil, "which", return_value="/usr/bin/uv"),
+            mock.patch.object(hymt.subprocess, "run", side_effect=fake_run),
+        ):
+            hymt.ensure_hymt_dependencies(True, backend="transformers", model_id="tencent/Hy-MT3-7B")
+
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]
+        self.assertNotIn("-U", cmd)
+        self.assertIn("-c", cmd)
+        self.assertIn("bitsandbytes", cmd)
+        self.assertEqual(
+            captured_constraints[0].splitlines(),
+            ["torch==2.14.1+cu130", "numpy==2.1.0"],
+        )
+        self.assertFalse(constraint_paths[0].exists())
