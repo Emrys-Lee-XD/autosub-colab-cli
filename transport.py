@@ -7,11 +7,12 @@ import os
 import posixpath
 import shutil
 import string
+import tarfile
 import time
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import common
 from colab_runner import ColabRunner
@@ -63,6 +64,43 @@ def _atomic_copy(src: Path, dst: Path) -> None:
         os.replace(tmp, dst)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _needs_short_staging(path: Path) -> bool:
+    """Return True when UTF-8 path length risks hitting WSL/Linux NAME_MAX (255 bytes)."""
+    raw = str(path)
+    if len(raw.encode("utf-8")) > 200:
+        return True
+    return any(len(part.encode("utf-8")) > 180 for part in path.parts)
+
+
+def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> list[str]:
+    """Safely extract tar entries under `dest_dir`, blocking path traversal."""
+    extracted: list[str] = []
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(tar_path, "r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            rel = member.name.replace("\\", "/").lstrip("/")
+            if not rel or ".." in rel.split("/"):
+                continue
+            target = (dest_resolved / rel).resolve()
+            if dest_resolved not in target.parents:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with src, tmp.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+            extracted.append(rel)
+    return extracted
 
 
 class BaseTransport(ABC):
@@ -118,6 +156,45 @@ class BaseTransport(ABC):
     @abstractmethod
     def cleanup_batch(self) -> None:
         """Remove all intermediate files and the batch directory."""
+
+    def upload_bundle(
+        self,
+        files: Sequence[tuple[Path, str]],
+        *,
+        json_items: Sequence[tuple[dict, str]] = (),
+    ) -> dict[str, dict]:
+        """Upload multiple files/JSON payloads, returning {rel_path: meta}."""
+        results: dict[str, dict] = {}
+        for local_path, rel_path in files:
+            meta = self.upload_file(local_path, rel_path)
+            results[meta["rel_path"]] = meta
+        for data, rel_path in json_items:
+            meta = self.upload_json(data, rel_path)
+            results[meta["rel_path"]] = meta
+        return results
+
+    def download_bundle(
+        self,
+        rel_paths: Sequence[str],
+        dest_dir: Path,
+        *,
+        delete_remote: Sequence[str] = (),
+        timeout: float = 300,
+    ) -> dict[str, Path]:
+        """Download multiple remote files into `dest_dir`, returning {rel_path: local_path}."""
+        dest_dir = Path(dest_dir)
+        downloaded: dict[str, Path] = {}
+        for rel in rel_paths:
+            norm = rel.strip("/").replace("\\", "/")
+            dst = dest_dir / norm.replace("/", os.sep)
+            try:
+                self.wait_and_download_file(norm, dst, timeout=timeout)
+                downloaded[norm] = dst
+            except Exception:
+                continue
+        for rel in delete_remote:
+            self.delete_remote_file(rel)
+        return downloaded
 
 
 class DriveMountTransport(BaseTransport):
@@ -504,6 +581,8 @@ class DirectTransport(BaseTransport):
 
     name = "direct"
 
+    _PRECREATED_SUBDIRS = ("audio", "source", "out", "status", "checkpoints")
+
     def __init__(self, batch_id: str, runner: ColabRunner, *, scratch_dir: Optional[Path] = None):
         super().__init__(batch_id)
         self._runner = runner
@@ -516,32 +595,180 @@ class DirectTransport(BaseTransport):
     def remote_batch_dir(self) -> str:
         return posixpath.join("/content/autosub_work", self.batch_id)
 
+    def _flush_tar_bundle(self, items: Sequence[tuple[Path, str]]) -> None:
+        """Upload multiple staged files in one uncompressed tar + one remote extract."""
+        assert self._runner and self._session
+        if not items:
+            return
+        bundle_name = f"in_bundle_{uuid.uuid4().hex}.tar"
+        local_tar = self.scratch_dir / bundle_name
+        remote_tar = posixpath.join(self.remote_batch_dir, bundle_name)
+        try:
+            with tarfile.open(local_tar, "w:") as tf:
+                for local_path, rel_path in items:
+                    arcname = rel_path.strip("/").replace("\\", "/")
+                    tf.add(local_path, arcname=arcname, recursive=False)
+            self._runner.upload(self._session, local_tar, remote_tar)
+            extract_code = (
+                "import pathlib, tarfile\n"
+                f"base = pathlib.Path({self.remote_batch_dir!r}).resolve()\n"
+                f"tp = pathlib.Path({remote_tar!r})\n"
+                "try:\n"
+                "    with tarfile.open(tp, 'r:') as tf:\n"
+                "        for m in tf.getmembers():\n"
+                "            if not m.isfile():\n"
+                "                continue\n"
+                "            rel = m.name.replace('\\\\', '/').lstrip('/')\n"
+                "            if not rel or '..' in rel.split('/'):\n"
+                "                continue\n"
+                "            dst = (base / rel).resolve()\n"
+                "            if base not in dst.parents:\n"
+                "                continue\n"
+                "            dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                "            with tf.extractfile(m) as src, dst.open('wb') as out:\n"
+                "                out.write(src.read())\n"
+                "finally:\n"
+                "    tp.unlink(missing_ok=True)\n"
+            )
+            self._runner.exec_code(self._session, extract_code, exec_timeout=120, wall_timeout=150)
+        finally:
+            local_tar.unlink(missing_ok=True)
+
     def prepare_remote(self, runner: ColabRunner, session: str) -> None:
         self._runner = runner
         self._session = session
         mkdir_code = (
             "import pathlib\n"
             f"base = pathlib.Path({self.remote_batch_dir!r})\n"
-            "for sub in ('audio', 'source', 'out', 'status', 'checkpoints'):\n"
+            f"for sub in {self._PRECREATED_SUBDIRS!r}:\n"
             "    (base / sub).mkdir(parents=True, exist_ok=True)\n"
         )
         runner.exec_code(session, mkdir_code, exec_timeout=60, wall_timeout=90)
         self._prepared = True
-        for local_path, rel_path in self._pending_uploads:
-            self._upload_now(local_path, rel_path)
-        self._pending_uploads.clear()
+        if self._pending_uploads:
+            self._flush_tar_bundle(self._pending_uploads)
+            self._pending_uploads.clear()
 
     def _upload_now(self, local_path: Path, rel_path: str) -> None:
         assert self._runner and self._session
         remote_target = self.remote_path(rel_path)
         parent = posixpath.dirname(remote_target)
-        self._runner.exec_code(
-            self._session,
-            f"import pathlib; pathlib.Path({parent!r}).mkdir(parents=True, exist_ok=True)\n",
-            exec_timeout=30,
-            wall_timeout=60,
+        precreated = {self.remote_batch_dir, *(posixpath.join(self.remote_batch_dir, s) for s in self._PRECREATED_SUBDIRS)}
+        if parent not in precreated:
+            self._runner.exec_code(
+                self._session,
+                f"import pathlib; pathlib.Path({parent!r}).mkdir(parents=True, exist_ok=True)\n",
+                exec_timeout=30,
+                wall_timeout=60,
+            )
+        temp_stage: Optional[Path] = None
+        src_path = local_path
+        try:
+            if self._runner.uses_wsl and _needs_short_staging(local_path):
+                temp_stage = self.scratch_dir / f".ul_{uuid.uuid4().hex}{local_path.suffix}"
+                _atomic_copy(local_path, temp_stage)
+                src_path = temp_stage
+            self._runner.upload(self._session, src_path, remote_target)
+        finally:
+            if temp_stage is not None:
+                temp_stage.unlink(missing_ok=True)
+
+    def upload_bundle(
+        self,
+        files: Sequence[tuple[Path, str]],
+        *,
+        json_items: Sequence[tuple[dict, str]] = (),
+    ) -> dict[str, dict]:
+        results: dict[str, dict] = {}
+        bundle_items: list[tuple[Path, str]] = []
+        temp_json_paths: list[Path] = []
+        try:
+            for local_path, rel_path in files:
+                resolved = Path(local_path).resolve()
+                norm_rel = rel_path.strip("/").replace("\\", "/")
+                staged = self.scratch_dir / norm_rel.replace("/", os.sep)
+                if resolved != staged.resolve():
+                    _atomic_copy(resolved, staged)
+                bundle_items.append((staged, norm_rel))
+                results[norm_rel] = {
+                    "rel_path": norm_rel,
+                    "size": staged.stat().st_size,
+                    "sha256": common.file_sha256(staged),
+                }
+            for data, rel_path in json_items:
+                norm_rel = rel_path.strip("/").replace("\\", "/")
+                staged = self.scratch_dir / norm_rel.replace("/", os.sep)
+                common.atomic_write_json(staged, data)
+                temp_json_paths.append(staged)
+                bundle_items.append((staged, norm_rel))
+                results[norm_rel] = {
+                    "rel_path": norm_rel,
+                    "size": staged.stat().st_size,
+                    "sha256": common.file_sha256(staged),
+                }
+            if self._prepared and self._session:
+                self._flush_tar_bundle(bundle_items)
+            else:
+                self._pending_uploads.extend(bundle_items)
+            return results
+        finally:
+            if self._prepared and self._session:
+                for p in temp_json_paths:
+                    p.unlink(missing_ok=True)
+
+    def download_bundle(
+        self,
+        rel_paths: Sequence[str],
+        dest_dir: Path,
+        *,
+        delete_remote: Sequence[str] = (),
+        timeout: float = 300,
+    ) -> dict[str, Path]:
+        assert self._runner and self._session
+        norm_rels = [r.strip("/").replace("\\", "/") for r in rel_paths if r]
+        norm_dels = [r.strip("/").replace("\\", "/") for r in delete_remote if r]
+        if not norm_rels and not norm_dels:
+            return {}
+        bundle_name = f"out_bundle_{uuid.uuid4().hex}.tar"
+        remote_tar = posixpath.join(self.remote_batch_dir, bundle_name)
+        local_tar = self.scratch_dir / bundle_name
+        pack_code = (
+            "import pathlib, tarfile\n"
+            f"base = pathlib.Path({self.remote_batch_dir!r})\n"
+            f"rels = {norm_rels!r}\n"
+            f"dels = {norm_dels!r}\n"
+            f"tp = pathlib.Path({remote_tar!r})\n"
+            "count = 0\n"
+            "with tarfile.open(tp, 'w:') as tf:\n"
+            "    for rel in rels:\n"
+            "        fp = base / rel\n"
+            "        if fp.is_file():\n"
+            "            tf.add(fp, arcname=rel, recursive=False)\n"
+            "            count += 1\n"
+            "for rel in dels:\n"
+            "    (base / rel).unlink(missing_ok=True)\n"
+            "print(f'AUTOSUB_BUNDLE_COUNT={count}')\n"
         )
-        self._runner.upload(self._session, local_path, remote_target)
+        try:
+            self._runner.exec_code(self._session, pack_code, exec_timeout=120, wall_timeout=150)
+            if not norm_rels:
+                return {}
+            self._runner.download(self._session, remote_tar, local_tar, timeout=max(60, timeout))
+            dest_path = Path(dest_dir)
+            dest_path.mkdir(parents=True, exist_ok=True)
+            extracted = _safe_extract_tar(local_tar, dest_path)
+            return {rel: dest_path / rel.replace("/", os.sep) for rel in extracted}
+        finally:
+            local_tar.unlink(missing_ok=True)
+            try:
+                self._runner.exec_code(
+                    self._session,
+                    f"import pathlib; pathlib.Path({remote_tar!r}).unlink(missing_ok=True)\n",
+                    exec_timeout=30,
+                    wall_timeout=60,
+                )
+            except Exception:
+                pass
 
     def upload_file(self, local_path: Path, rel_path: str) -> dict:
         local_path = Path(local_path).resolve()
@@ -582,14 +809,16 @@ class DirectTransport(BaseTransport):
         assert self._runner and self._session
         local_dst = Path(local_dst)
         local_dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = local_dst.with_name(f".{local_dst.name}.{uuid.uuid4().hex}.tmp")
+        # Always download into a short ASCII path first to avoid WSL drvfs NAME_MAX (Errno 36)
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        dl_tmp = self.scratch_dir / f".dl_{uuid.uuid4().hex}.tmp"
         try:
-            self._runner.download(self._session, self.remote_path(rel_path), tmp, timeout=max(60, timeout))
-            if expected_sha256 and common.file_sha256(tmp) != expected_sha256:
+            self._runner.download(self._session, self.remote_path(rel_path), dl_tmp, timeout=max(60, timeout))
+            if expected_sha256 and common.file_sha256(dl_tmp) != expected_sha256:
                 raise RuntimeError(f"SHA-256 mismatch on downloaded file: {rel_path}")
-            os.replace(tmp, local_dst)
+            _atomic_copy(dl_tmp, local_dst)
         finally:
-            tmp.unlink(missing_ok=True)
+            dl_tmp.unlink(missing_ok=True)
         return local_dst
 
     def read_remote_json(self, rel_path: str, *, timeout: float = 300) -> Optional[dict]:

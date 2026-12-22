@@ -99,3 +99,51 @@ class ColabRunnerTests(TestCase):
             res = runner.exec_script("s1", Path("remote/colab_stt_worker.py"))
         self.assertEqual(res, "ok")
         self.assertEqual(calls["n"], 2)
+
+    def test_idle_watchdog_kills_silent_process(self):
+        import sys
+        from colab_runner import ColabIdleTimeoutError
+
+        runner = ColabRunner(colab_cmd=sys.executable)
+        with self.assertRaises(ColabIdleTimeoutError):
+            runner._run_streaming(["-c", "import time; time.sleep(5)"], idle_timeout=0.35)
+
+    def test_gpu_fallback_chain_on_503_and_no_silent_t4(self):
+        from colab_runner import parse_gpu_chain
+
+        self.assertEqual(parse_gpu_chain("L4", "A100,G4,L4"), ["L4", "A100", "G4"])
+        runner = ColabRunner(colab_cmd="colab")
+        tried = []
+
+        def fake_new(session, *, gpu="L4", high_mem=False):
+            tried.append(gpu)
+            if gpu == "L4":
+                raise RuntimeError("HTTP 503 Service Unavailable")
+
+        with (
+            mock.patch.object(runner, "new_session", side_effect=fake_new),
+            mock.patch.object(runner, "stop_session") as mocked_stop,
+            mock.patch("colab_runner.time.sleep"),
+        ):
+            with colab_session(runner, "s-fb", gpu="L4", gpu_fallback="A100", provision_retries=1):
+                pass
+        self.assertEqual(tried, ["L4", "A100"])
+        self.assertEqual(runner.last_allocated_gpu, "A100")
+        mocked_stop.assert_called_once_with("s-fb")
+
+        # Without T4 in fallback, T4 is never tried automatically
+        tried.clear()
+
+        def always_503(session, *, gpu="L4", high_mem=False):
+            tried.append(gpu)
+            raise RuntimeError("503 capacity exhausted")
+
+        with (
+            mock.patch.object(runner, "new_session", side_effect=always_503),
+            mock.patch("colab_runner.time.sleep"),
+        ):
+            with self.assertRaises(RuntimeError):
+                with colab_session(runner, "s-no-t4", gpu="L4", gpu_fallback="", provision_retries=2):
+                    pass
+        self.assertEqual(tried, ["L4", "L4"])
+        self.assertNotIn("T4", tried)

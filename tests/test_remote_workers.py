@@ -392,3 +392,23 @@ class RemoteWorkersTests(TestCase):
             ["torch==2.14.1+cu130", "numpy==2.1.0"],
         )
         self.assertFalse(constraint_paths[0].exists())
+
+    def test_hymt_resident_cache_reuse_and_unload(self):
+        hymt = _load_remote_module("colab_hymt_worker")
+        calls = []
+
+        def fake_load(model_id, quant, backend="transformers"):
+            calls.append((model_id, quant, backend))
+            return ("tok", "mdl")
+
+        with (
+            mock.patch.object(hymt, "load_hymt_model", side_effect=fake_load),
+            mock.patch.object(hymt, "unload_hymt") as mocked_unload,
+        ):
+            t1, m1 = hymt.get_or_load_hymt_model("tencent/Hy-MT3-7B", "auto", "transformers")
+            t2, m2 = hymt.get_or_load_hymt_model("tencent/Hy-MT3-7B", "auto", "transformers")
+            self.assertEqual((t1, m1), (t2, m2))
+            self.assertEqual(len(calls), 1)
+            hymt.unload_cached_hymt()
+            mocked_unload.assert_called_once_with("tok", "mdl")
+            self.assertNotIn("_AUTOSUB_HYMT_STATE", hymt.__dict__)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -173,18 +174,31 @@ def patch_pyav_metadata_errors() -> None:
     print("[colab-stt] Applied PyAV metadata_errors compatibility shim.", flush=True)
 
 
-def ensure_faster_whisper():
+def ensure_faster_whisper(include_cuda12: bool = False):
+    pkgs: list[str] = []
     try:
         import faster_whisper  # noqa: F401
-        return
     except ImportError:
-        pass
-    print("[colab-stt] Installing faster-whisper...", flush=True)
+        pkgs.append("faster-whisper")
+    if include_cuda12:
+        need_cu12 = False
+        try:
+            import ctranslate2
+            need_cu12 = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            need_cu12 = False
+        if need_cu12:
+            cu12_dirs = _find_cu12_lib_dirs()
+            if not (_has_lib(cu12_dirs, "libcublas.so.12") and _has_lib(cu12_dirs, "libcudnn.so.9")):
+                pkgs.extend(["nvidia-cublas-cu12", "nvidia-cudnn-cu12"])
+    if not pkgs:
+        return
+    print(f"[colab-stt] Installing {', '.join(pkgs)}...", flush=True)
     installer = shutil.which("uv")
     if installer:
-        cmd = [installer, "pip", "install", "--system", "-q", "faster-whisper", "av<19"]
+        cmd = [installer, "pip", "install", "--system", *pkgs]
     else:
-        cmd = [sys.executable, "-m", "pip", "install", "-q", "faster-whisper", "av<19"]
+        cmd = [sys.executable, "-m", "pip", "install", *pkgs]
     subprocess.run(cmd, check=True)
 
 
@@ -228,9 +242,9 @@ def ensure_cuda12_runtime() -> None:
         print("[colab-stt] Installing CUDA 12 runtime libs (nvidia-cublas-cu12, nvidia-cudnn-cu12)...", flush=True)
         installer = shutil.which("uv")
         if installer:
-            cmd = [installer, "pip", "install", "--system", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+            cmd = [installer, "pip", "install", "--system", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
         else:
-            cmd = [sys.executable, "-m", "pip", "install", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+            cmd = [sys.executable, "-m", "pip", "install", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
         subprocess.run(cmd, check=True)
         cu12_dirs = _find_cu12_lib_dirs()
     if cu12_dirs:
@@ -254,6 +268,8 @@ def get_or_load_whisper(model_size: str, compute_type: str):
     if hf_home:
         Path(hf_home).mkdir(parents=True, exist_ok=True)
         os.environ["HF_HOME"] = hf_home
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 
     state = globals().get("_AUTOSUB_WHISPER_STATE")
     device, resolved_compute = detect_device_and_compute(compute_type)
@@ -263,7 +279,7 @@ def get_or_load_whisper(model_size: str, compute_type: str):
         return state["model"]
 
     unload_whisper()
-    ensure_faster_whisper()
+    ensure_faster_whisper(include_cuda12=(device == "cuda"))
     patch_pyav_metadata_errors()
     if device == "cuda":
         ensure_cuda12_runtime()

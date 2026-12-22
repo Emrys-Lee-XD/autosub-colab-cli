@@ -85,3 +85,80 @@ class TransportTests(TestCase):
 
                 transport.cleanup_batch()
                 self.assertFalse((root / "scratch").exists())
+
+    def test_direct_transport_tar_bundle_and_long_cjk_download(self):
+        import io
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = ColabRunner(colab_cmd="colab")
+            transport = DirectTransport("batch_tar", runner, scratch_dir=root / "scratch")
+
+            a1 = root / "one.opus"
+            a2 = root / "two.opus"
+            a1.write_bytes(b"opus-1")
+            a2.write_bytes(b"opus-2")
+
+            uploaded_tars = []
+            exec_calls = []
+
+            def fake_upload(session, local_path, remote_path, timeout=600):
+                with tarfile.open(local_path, "r:") as tf:
+                    uploaded_tars.append(sorted(tf.getnames()))
+                return "ok"
+
+            def fake_exec(session, code, **kw):
+                exec_calls.append(code)
+                return ""
+
+            def fake_dl_bundle(session, remote_path, local_path, timeout=600):
+                # Return a tar containing status + source SRT
+                with tarfile.open(local_path, "w:") as tf:
+                    for rel, body in (
+                        ("status/j1.stt.json", b'{"status":"ok","job_id":"j1"}'),
+                        ("source/j1.source.srt", b"1\n00:00:00,000 --> 00:00:01,000\nhello\n\n"),
+                    ):
+                        info = tarfile.TarInfo(rel)
+                        info.size = len(body)
+                        tf.addfile(info, io.BytesIO(body))
+                return "ok"
+
+            with (
+                mock.patch.object(runner, "exec_code", side_effect=fake_exec),
+                mock.patch.object(runner, "upload", side_effect=fake_upload),
+                mock.patch.object(runner, "download", side_effect=fake_dl_bundle) as mocked_dl,
+            ):
+                transport.prepare_remote(runner, "sess-tar")
+                metas = transport.upload_bundle(
+                    [(a1, "audio/j1.stt.opus"), (a2, "audio/j2.stt.opus")],
+                    json_items=[({"batch_id": "batch_tar"}, "manifest.json")],
+                )
+                self.assertEqual(len(metas), 3)
+                self.assertEqual(uploaded_tars, [["audio/j1.stt.opus", "audio/j2.stt.opus", "manifest.json"]])
+
+                dl_dir = root / "dl"
+                fetched = transport.download_bundle(
+                    ["status/j1.stt.json", "source/j1.source.srt"],
+                    dl_dir,
+                    delete_remote=["audio/j1.stt.opus"],
+                )
+                self.assertIn("status/j1.stt.json", fetched)
+                self.assertIn("source/j1.source.srt", fetched)
+                self.assertIn("audio/j1.stt.opus", "\n".join(exec_calls))
+
+                # Ensure wait_and_download_file downloads into short scratch path, NOT long local_dst directly
+                long_dir = root / ("日" * 35) / ("美" * 35)
+                long_dst = long_dir / "out.srt"
+                seen_dl_targets = []
+
+                def record_dl(session, remote_path, local_path, timeout=600):
+                    seen_dl_targets.append(Path(local_path))
+                    Path(local_path).write_bytes(b"ok-content")
+                    return "ok"
+
+                mocked_dl.side_effect = record_dl
+                transport.wait_and_download_file("out/j1.translated.srt", long_dst)
+                self.assertEqual(long_dst.read_bytes(), b"ok-content")
+                self.assertEqual(seen_dl_targets[0].parent, (root / "scratch"))
+                self.assertNotIn("日", str(seen_dl_targets[0]))

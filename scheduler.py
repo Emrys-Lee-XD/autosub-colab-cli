@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
+import shutil
+import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import audio_extract
 import common
-from colab_runner import ColabRunner, colab_session
+from colab_runner import ColabIdleTimeoutError, ColabRunner, colab_session
 from job import ColabJob
 from language_config import hymt_language_name, language_label
 from process_utils import StageError, run_captured
@@ -138,7 +142,86 @@ class BatchColabScheduler:
             "output_mode": self.args.output_mode,
         }
 
+    def _hf_token(self) -> str:
+        token = os.environ.get("HF_TOKEN", "").strip()
+        if not token and self.jobs:
+            try:
+                token = str(self.jobs[0].translation.api_key() or "").strip()
+            except Exception:
+                token = ""
+        return token
+
+    @staticmethod
+    def _chunk(items: list, size: int) -> list[list]:
+        if size <= 0 or len(items) <= size:
+            return [items] if items else []
+        return [items[i:i + size] for i in range(0, len(items), size)]
+
+    def _scratch_root(self) -> Path:
+        root = getattr(self.runner, "scratch_dir", None)
+        path = Path(root) if root else Path(tempfile.gettempdir()) / "autosub-colab-scripts"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _begin_extract_wave(self, wave_jobs: list[ColabJob]) -> list[ColabJob]:
+        to_run: list[ColabJob] = []
+        for job in wave_jobs:
+            try:
+                job.start()
+                if job.phase == "audio_ready":
+                    continue
+                if job.phase != "pending":
+                    continue
+                assert job.work_dir and job.audio_file and job.audio_proof
+                job.audio_proof.unlink(missing_ok=True)
+                job.phase = "extracting"
+                job.save(status="running", stage="extracting", audio_attempt=job.audio_identity())
+                to_run.append(job)
+            except Exception as exc:
+                job.fail(exc)
+                common.Log.error(f"Audio extraction prep failed ({job.inp.name}): {redact(exc)}")
+        return to_run
+
+    @staticmethod
+    def _extract_worker(job: ColabJob) -> Path:
+        assert job.work_dir and job.audio_file and job.audio_proof
+        extracted = audio_extract.extract_audio(
+            job.inp,
+            job.work_dir,
+            audio_format=job.audio_format,
+            target_name=job.audio_file.name,
+            downmix=getattr(job.args, "downmix", "auto"),
+        )
+        common.atomic_write_json(
+            job.audio_proof,
+            dict(identity=job.audio_identity(), size=extracted.stat().st_size),
+        )
+        return extracted
+
+    @staticmethod
+    def _finish_extract_futures(futures: list[tuple[ColabJob, object]]) -> list[ColabJob]:
+        ready: list[ColabJob] = []
+        for job, fut in futures:
+            try:
+                fut.result()
+                job.commit_audio()
+                ready.append(job)
+            except Exception as exc:
+                job.fail(exc)
+                common.Log.error(f"Audio extraction failed ({job.inp.name}): {redact(exc)}")
+        return ready
+
+    def _save_metrics(self, metrics: dict) -> None:
+        if getattr(self.args, "no_progress_log", False) or not self.store.path:
+            return
+        try:
+            metrics_path = Path(self.store.path).parent / ".autosub_metrics.json"
+            common.atomic_write_json(metrics_path, metrics)
+        except OSError as exc:
+            common.Log.warn(f"Could not write metrics summary: {exc}")
+
     def run(self) -> int:
+        run_t0 = time.monotonic()
         active_jobs = [job for job in self.jobs if job.phase not in TERMINAL_PHASES]
         if not active_jobs:
             common.Log.info("All inputs already complete or verified no-text; skipping Colab.")
@@ -168,206 +251,438 @@ class BatchColabScheduler:
             failed = self.initial_failures + sum(job.phase == "failed" for job in self.jobs)
             return 1 if failed else 0
 
-        # Phase 1: Local Audio Extraction for pending jobs
-        need_extract = [job for job in active_jobs if job.phase == "pending"]
-        if need_extract:
-            common.Log.step(f"Phase 1/5: Local Audio Extraction ({len(need_extract)} videos)")
-            for idx, job in enumerate(need_extract, 1):
-                try:
-                    common.Log.info(f"[{idx}/{len(need_extract)}] Extracting audio: {job.inp.name}")
-                    job.extract_local_audio()
-                except Exception as exc:
-                    job.fail(exc)
-                    common.Log.error(f"Audio extraction failed ({job.inp.name}): {redact(exc)}")
+        wave_size = int(getattr(self.args, "wave_size", 20))
+        extract_workers = max(1, min(8, int(getattr(self.args, "extract_workers", 3))))
+        stt_idle_timeout = float(getattr(self.args, "stt_idle_timeout_seconds", 480)) or None
+        hymt_idle_timeout = float(getattr(self.args, "translate_idle_timeout_seconds", 900)) or None
+        max_vm_restarts = max(0, int(getattr(self.args, "max_vm_restarts", 2)))
+        gpu_fallback = str(getattr(self.args, "gpu_fallback", "") or "")
+        provision_retries = int(getattr(self.args, "gpu_provision_retries", 2))
+        sync_timeout = str(getattr(self.args, "drive_sync_timeout", 300))
+        hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
+        hf_token = self._hf_token()
+        stt_script = self.script_dir / "remote" / "colab_stt_worker.py"
+        hymt_script = self.script_dir / "remote" / "colab_hymt_worker.py"
 
-        stt_jobs_list = [job for job in self.jobs if job.phase == "audio_ready"]
-        pre_source_jobs = [job for job in self.jobs if job.phase == "source_ready"]
-        if not stt_jobs_list and not pre_source_jobs:
-            return 1
+        pending_jobs = [job for job in active_jobs if job.phase == "pending"]
+        already_audio = [job for job in active_jobs if job.phase == "audio_ready"]
+        pre_source_jobs = [job for job in active_jobs if job.phase == "source_ready"]
+        pending_waves = self._chunk(pending_jobs, wave_size)
 
-        transport = self.transport_factory(self.args, self.runner, self.batch_id)
-        try:
-            # Phase 2: Upload audio and pre-existing source SRTs
-            common.Log.step(
-                f"Phase 2/5: Staging files via {transport.name} "
-                f"(audio={len(stt_jobs_list)}, source_srt={len(pre_source_jobs)})"
-            )
-            stt_manifest_entries = []
-            for job in stt_jobs_list:
-                assert job.audio_file is not None
-                rel = f"audio/{job.job_id}.stt.{job.audio_format}"
-                meta = transport.upload_file(job.audio_file, rel)
-                job.audio_upload_meta = meta
-                stt_manifest_entries.append({
-                    "job_id": job.job_id,
-                    "name": job.inp.name,
-                    "audio_rel": rel,
-                    "audio_sha256": meta["sha256"],
-                    "audio_size": meta["size"],
-                    "source_rel": f"source/{job.job_id}.source.srt",
-                    "stt_status_rel": f"status/{job.job_id}.stt.json",
-                })
+        metrics = {
+            "batch_id": self.batch_id,
+            "gpu_requested": self.args.gpu,
+            "gpu_fallback": gpu_fallback,
+            "gpu_allocated": "",
+            "wave_size": wave_size,
+            "extract_workers": extract_workers,
+            "total_jobs": len(self.jobs),
+            "extract_seconds": 0.0,
+            "transfer_seconds": 0.0,
+            "stt_seconds": 0.0,
+            "hymt_seconds": 0.0,
+            "wall_seconds": 0.0,
+            "stt_waves": 0,
+            "hymt_waves": 0,
+            "vm_restarts": 0,
+        }
 
-            for job in pre_source_jobs:
-                rel = f"source/{job.job_id}.source.srt"
-                meta = transport.upload_file(job.original, rel)
-                job.source_upload_meta = meta
+        def _extract_wave_submit(pool: ThreadPoolExecutor, wave_jobs: list[ColabJob]):
+            started_jobs = self._begin_extract_wave(wave_jobs)
+            futs: list[tuple[ColabJob, object]] = []
+            for idx, job in enumerate(started_jobs, 1):
+                common.Log.info(f"[{idx}/{len(started_jobs)}] Extracting audio: {job.inp.name}")
+                futs.append((job, pool.submit(self._extract_worker, job)))
+            return futs
 
-            manifest = {
-                "batch_id": self.batch_id,
-                "stt_config": self._stt_config(),
-                "hymt_config": self._hymt_config(),
-                "stt_jobs": stt_manifest_entries,
-                "translate_jobs": [],
-            }
-            transport.upload_json(manifest, "manifest.json")
+        # Phase 1: Extract Wave 1 (plus any already_audio jobs) before spinning up Colab
+        t_ext0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=extract_workers) as extract_pool:
+            first_ready: list[ColabJob] = list(already_audio)
+            next_wave_idx = 0
+            if pending_waves:
+                first_wave = pending_waves[0]
+                next_wave_idx = 1
+                common.Log.step(
+                    f"Phase 1/5: Local Audio Extraction "
+                    f"({len(first_wave)} videos, wave 1/{len(pending_waves)}, workers={extract_workers})"
+                )
+                futs = _extract_wave_submit(extract_pool, first_wave)
+                first_ready.extend(self._finish_extract_futures(futs))
+            metrics["extract_seconds"] += time.monotonic() - t_ext0
 
-            session_name = self._session_name()
-            stt_script = self.script_dir / "remote" / "colab_stt_worker.py"
-            hymt_script = self.script_dir / "remote" / "colab_hymt_worker.py"
-            sync_timeout = str(getattr(self.args, "drive_sync_timeout", 300))
+            if not first_ready and not pre_source_jobs and next_wave_idx >= len(pending_waves):
+                return 1
 
-            with colab_session(
-                self.runner,
-                session_name,
-                gpu=self.args.gpu,
-                high_mem=bool(getattr(self.args, "high_mem", False)),
-                keep_session=bool(getattr(self.args, "keep_session", False)),
-            ) as session:
-                transport.prepare_remote(self.runner, session)
+            # Build initial queue of STT waves; remaining pending_waves prefetch in background during STT
+            ready_stt_waves: list[list[ColabJob]] = self._chunk(first_ready, wave_size)
+            bg_futures: list[tuple[ColabJob, object]] = []
+            bg_pending_wave_idx = next_wave_idx
+            uploaded_source_jobs: set[str] = set()
 
-                # Phase 3: Batch Whisper STT on Colab (if any audio jobs)
-                if stt_jobs_list:
-                    common.Log.step(f"Phase 3/5: Colab Batch Speech-to-Text ({len(stt_jobs_list)} files)")
-                    stt_env = {
-                        "AUTOSUB_STT_MODE": "batch",
-                        "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
-                        "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
-                        "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
-                    }
-                    hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
-                    if hf_cache_dir:
-                        stt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
-                    try:
-                        self.runner.exec_script(
-                            session,
-                            stt_script,
-                            env=stt_env,
-                            exec_timeout=float(getattr(self.args, "colab_stt_timeout_seconds", 0)),
-                        )
-                    except Exception as exc:
-                        common.Log.warn(f"Colab STT batch reported error (checking per-job statuses): {redact(exc)}")
-
-                    # Pull & commit all generated source SRTs immediately
-                    for job in stt_jobs_list:
-                        status_rel = f"status/{job.job_id}.stt.json"
-                        st = transport.read_remote_json(status_rel, timeout=30)
-                        if not st or st.get("status") == "error":
-                            err = (st or {}).get("error", "Colab STT did not produce a status file")
-                            job.fail(err)
-                            continue
-                        try:
-                            job.start()
-                            assert job.work_dir is not None
-                            dl_tmp = job.work_dir / f"{job.job_id}.remote.source.srt"
-                            transport.wait_and_download_file(
-                                st["source_rel"],
-                                dl_tmp,
-                                expected_sha256=st.get("sha256"),
-                            )
-                            has_text = job.commit_source_from(dl_tmp)
-                            if has_text:
-                                job.source_upload_meta = {
-                                    "rel_path": st["source_rel"],
-                                    "sha256": st["sha256"],
-                                    "size": st["size"],
-                                }
-                            if not getattr(self.args, "keep_remote", False):
-                                transport.delete_remote_file(f"audio/{job.job_id}.stt.{job.audio_format}")
-                        except Exception as exc:
-                            job.fail(exc)
-
-                # Phase 4: Batch Hy-MT3 Translation on Colab
-                translate_jobs = [job for job in self.jobs if job.phase == "source_ready"]
-                if translate_jobs:
-                    common.Log.step(
-                        f"Phase 4/5: Colab Batch Translation ({self.args.model}, {len(translate_jobs)} subtitles)"
+            def _kick_prefetch():
+                nonlocal bg_pending_wave_idx, bg_futures
+                if not bg_futures and bg_pending_wave_idx < len(pending_waves):
+                    w = pending_waves[bg_pending_wave_idx]
+                    bg_pending_wave_idx += 1
+                    common.Log.info(
+                        f"Prefetching next audio wave in background ({len(w)} videos, "
+                        f"wave {bg_pending_wave_idx}/{len(pending_waves)})..."
                     )
-                    translate_entries = []
-                    for job in translate_jobs:
-                        job.prepare_translation()
-                        meta = job.source_upload_meta or {}
-                        translate_entries.append({
-                            "job_id": job.job_id,
-                            "name": job.inp.name,
-                            "source_rel": meta.get("rel_path", f"source/{job.job_id}.source.srt"),
-                            "source_sha256": meta.get("sha256", job.source_hash),
-                            "source_size": meta.get("size", job.original.stat().st_size),
-                            "out_rel": f"out/{job.job_id}.translated.srt",
-                            "translate_status_rel": f"status/{job.job_id}.translate.json",
-                        })
+                    bg_futures = _extract_wave_submit(extract_pool, w)
 
-                    manifest["translate_jobs"] = translate_entries
-                    transport.upload_json(manifest, "manifest.json")
+            transport = self.transport_factory(self.args, self.runner, self.batch_id)
+            try:
+                common.Log.step(
+                    f"Phase 2/5: Staging files via {transport.name} "
+                    f"(audio={sum(len(w) for w in ready_stt_waves)}, source_srt={len(pre_source_jobs)})"
+                )
+                # Pre-stage Wave 1 audio & any pre-existing SRTs before session creation
+                t_tr0 = time.monotonic()
+                initial_files: list[tuple[Path, str]] = []
+                first_wave_jobs = ready_stt_waves[0] if ready_stt_waves else []
+                stt_manifest_entries = []
+                for job in first_wave_jobs:
+                    assert job.audio_file is not None
+                    rel = f"audio/{job.job_id}.stt.{job.audio_format}"
+                    initial_files.append((job.audio_file, rel))
+                for job in pre_source_jobs:
+                    rel = f"source/{job.job_id}.source.srt"
+                    initial_files.append((job.original, rel))
+                    uploaded_source_jobs.add(job.job_id)
 
-                    hymt_env = {
-                        "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
-                        "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
-                        "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
-                    }
-                    hf_cache_dir = str(getattr(self.args, "hf_cache_dir", "") or "").strip()
-                    if hf_cache_dir:
-                        hymt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
-                    hf_token = self.jobs[0].translation.api_key() if self.jobs else ""
-                    if hf_token:
-                        hymt_env["HF_TOKEN"] = hf_token
+                staged_meta = transport.upload_bundle(initial_files) if initial_files else {}
+                for job in first_wave_jobs:
+                    rel = f"audio/{job.job_id}.stt.{job.audio_format}"
+                    meta = staged_meta[rel]
+                    job.audio_upload_meta = meta
+                    stt_manifest_entries.append({
+                        "job_id": job.job_id,
+                        "name": job.inp.name,
+                        "audio_rel": rel,
+                        "audio_sha256": meta["sha256"],
+                        "audio_size": meta["size"],
+                        "source_rel": f"source/{job.job_id}.source.srt",
+                        "stt_status_rel": f"status/{job.job_id}.stt.json",
+                    })
+                for job in pre_source_jobs:
+                    rel = f"source/{job.job_id}.source.srt"
+                    job.source_upload_meta = staged_meta[rel]
 
-                    try:
-                        self.runner.exec_script(
-                            session,
-                            hymt_script,
-                            env=hymt_env,
-                            exec_timeout=float(getattr(self.args, "colab_translate_timeout_seconds", 0)),
+                manifest = {
+                    "batch_id": self.batch_id,
+                    "stt_config": self._stt_config(),
+                    "hymt_config": self._hymt_config(),
+                    "stt_jobs": stt_manifest_entries,
+                    "translate_jobs": [],
+                }
+                transport.upload_json(manifest, "manifest.json")
+                metrics["transfer_seconds"] += time.monotonic() - t_tr0
+                wave1_staged = True
+
+                # Outer auto-recovery loop for hung/bad Colab VMs (ColabIdleTimeoutError)
+                for vm_attempt in range(1 + max_vm_restarts):
+                    if vm_attempt > 0:
+                        metrics["vm_restarts"] += 1
+                        uploaded_source_jobs.clear()
+                        wave1_staged = False
+                        common.Log.warn(
+                            f"检测到 Colab 节点异常卡死，自动重开新实例恢复 ({vm_attempt}/{max_vm_restarts})..."
                         )
-                    except Exception as exc:
-                        common.Log.warn(f"Colab Hy-MT3 batch reported error (checking per-job statuses): {redact(exc)}")
+                        # Re-gather remaining unfinished audio_ready / source_ready jobs
+                        rem_audio = [j for j in self.jobs if j.phase == "audio_ready"]
+                        ready_stt_waves = self._chunk(rem_audio, wave_size)
 
-                    # Phase 5: Pull translated SRTs back and match to local videos
-                    common.Log.step("Phase 5/5: Downloading & matching translated subtitles locally")
-                    for job in translate_jobs:
-                        status_rel = f"status/{job.job_id}.translate.json"
-                        st = transport.read_remote_json(status_rel, timeout=30)
-                        if not st or st.get("status") != "ok":
-                            err = (st or {}).get("error", "Colab Hy-MT3 did not produce a valid status")
-                            job.fail(err)
-                            continue
-                        try:
-                            job.start()
-                            assert job.work_dir is not None
-                            dl_tmp = job.work_dir / f"{job.job_id}.remote.translated.srt"
-                            transport.wait_and_download_file(
-                                st["out_rel"],
-                                dl_tmp,
-                                expected_sha256=st.get("sha256"),
-                            )
-                            job.commit_output_from(dl_tmp)
-                        except Exception as exc:
-                            job.fail(exc)
+                    session_name = self._session_name() if vm_attempt == 0 else f"{self._session_name()}-r{vm_attempt}"
+                    try:
+                        with colab_session(
+                            self.runner,
+                            session_name,
+                            gpu=self.args.gpu,
+                            gpu_fallback=gpu_fallback,
+                            provision_retries=provision_retries,
+                            high_mem=bool(getattr(self.args, "high_mem", False)),
+                            keep_session=bool(getattr(self.args, "keep_session", False)),
+                        ) as session:
+                            metrics["gpu_allocated"] = getattr(self.runner, "last_allocated_gpu", "") or self.args.gpu
+                            transport.prepare_remote(self.runner, session)
 
+                            # Stage 1: Rolling STT waves (Whisper stays resident across waves)
+                            wave_num = 0
+                            while ready_stt_waves or bg_futures or bg_pending_wave_idx < len(pending_waves):
+                                if not ready_stt_waves:
+                                    if bg_futures:
+                                        t_ew = time.monotonic()
+                                        more_ready = self._finish_extract_futures(bg_futures)
+                                        bg_futures = []
+                                        metrics["extract_seconds"] += time.monotonic() - t_ew
+                                        if more_ready:
+                                            ready_stt_waves.extend(self._chunk(more_ready, wave_size))
+                                    if not ready_stt_waves and bg_pending_wave_idx < len(pending_waves):
+                                        w = pending_waves[bg_pending_wave_idx]
+                                        bg_pending_wave_idx += 1
+                                        t_ew = time.monotonic()
+                                        futs = _extract_wave_submit(extract_pool, w)
+                                        more_ready = self._finish_extract_futures(futs)
+                                        metrics["extract_seconds"] += time.monotonic() - t_ew
+                                        if more_ready:
+                                            ready_stt_waves.extend(self._chunk(more_ready, wave_size))
+                                    if not ready_stt_waves:
+                                        break
+
+                                current_wave = ready_stt_waves.pop(0)
+                                wave_num += 1
+                                _kick_prefetch()
+
+                                has_more_stt = bool(ready_stt_waves or bg_futures or bg_pending_wave_idx < len(pending_waves))
+                                # Upload audio & manifest for waves after the initially staged wave
+                                if wave_num == 1 and wave1_staged:
+                                    pass
+                                else:
+                                    t_tr = time.monotonic()
+                                    up_files = [
+                                        (j.audio_file, f"audio/{j.job_id}.stt.{j.audio_format}")
+                                        for j in current_wave
+                                        if j.audio_file is not None
+                                    ]
+                                    metas = transport.upload_bundle(up_files) if up_files else {}
+                                    entries = []
+                                    for j in current_wave:
+                                        rel = f"audio/{j.job_id}.stt.{j.audio_format}"
+                                        m = metas[rel]
+                                        j.audio_upload_meta = m
+                                        entries.append({
+                                            "job_id": j.job_id,
+                                            "name": j.inp.name,
+                                            "audio_rel": rel,
+                                            "audio_sha256": m["sha256"],
+                                            "audio_size": m["size"],
+                                            "source_rel": f"source/{j.job_id}.source.srt",
+                                            "stt_status_rel": f"status/{j.job_id}.stt.json",
+                                        })
+                                    manifest["stt_jobs"] = entries
+                                    manifest["translate_jobs"] = []
+                                    transport.upload_bundle([], json_items=[(manifest, "manifest.json")])
+                                    metrics["transfer_seconds"] += time.monotonic() - t_tr
+
+                                total_stt_waves_label = f" (wave {wave_num})" if (wave_num > 1 or has_more_stt) else ""
+                                common.Log.step(
+                                    f"Phase 3/5: Colab Batch Speech-to-Text ({len(current_wave)} files){total_stt_waves_label}"
+                                )
+                                stt_env = {
+                                    "AUTOSUB_STT_MODE": "batch",
+                                    "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
+                                    "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
+                                    "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
+                                    "AUTOSUB_KEEP_WHISPER": "1" if has_more_stt else "0",
+                                }
+                                if hf_cache_dir:
+                                    stt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
+                                if hf_token:
+                                    stt_env["HF_TOKEN"] = hf_token
+
+                                t_stt = time.monotonic()
+                                try:
+                                    self.runner.exec_script(
+                                        session,
+                                        stt_script,
+                                        env=stt_env,
+                                        exec_timeout=float(getattr(self.args, "colab_stt_timeout_seconds", 0)),
+                                        idle_timeout=stt_idle_timeout,
+                                    )
+                                except ColabIdleTimeoutError:
+                                    metrics["stt_seconds"] += time.monotonic() - t_stt
+                                    raise
+                                except Exception as exc:
+                                    common.Log.warn(
+                                        f"Colab STT batch reported error (checking per-job statuses): {redact(exc)}"
+                                    )
+                                metrics["stt_seconds"] += time.monotonic() - t_stt
+                                metrics["stt_waves"] += 1
+
+                                # Pull all STT statuses + source SRTs in one bundle and delete remote audio
+                                t_dl = time.monotonic()
+                                dl_rels = []
+                                del_rels = []
+                                for j in current_wave:
+                                    dl_rels.append(f"status/{j.job_id}.stt.json")
+                                    dl_rels.append(f"source/{j.job_id}.source.srt")
+                                    if not getattr(self.args, "keep_remote", False):
+                                        del_rels.append(f"audio/{j.job_id}.stt.{j.audio_format}")
+                                dl_dir = self._scratch_root() / f"stt_dl_{uuid.uuid4().hex}"
+                                try:
+                                    fetched = transport.download_bundle(dl_rels, dl_dir, delete_remote=del_rels, timeout=300)
+                                    metrics["transfer_seconds"] += time.monotonic() - t_dl
+                                    for j in current_wave:
+                                        st_path = fetched.get(f"status/{j.job_id}.stt.json")
+                                        st = json.loads(st_path.read_text(encoding="utf-8")) if st_path and st_path.is_file() else None
+                                        if not isinstance(st, dict) or st.get("status") == "error":
+                                            err = (st or {}).get("error", "Colab STT did not produce a status file")
+                                            j.fail(err)
+                                            continue
+                                        src_local = fetched.get(st.get("source_rel", f"source/{j.job_id}.source.srt"))
+                                        if src_local is None or not src_local.is_file():
+                                            j.fail(f"Downloaded source SRT missing: {st.get('source_rel')}")
+                                            continue
+                                        if st.get("sha256") and common.file_sha256(src_local) != st["sha256"]:
+                                            j.fail(f"SHA-256 mismatch on source SRT: {st.get('source_rel')}")
+                                            continue
+                                        try:
+                                            j.start()
+                                            assert j.work_dir is not None
+                                            dl_tmp = j.work_dir / f"{j.job_id}.remote.source.srt"
+                                            shutil.copy2(src_local, dl_tmp)
+                                            has_text = j.commit_source_from(dl_tmp)
+                                            if has_text:
+                                                j.source_upload_meta = {
+                                                    "rel_path": st["source_rel"],
+                                                    "sha256": st["sha256"],
+                                                    "size": st["size"],
+                                                }
+                                                uploaded_source_jobs.add(j.job_id)
+                                        except Exception as exc:
+                                            j.fail(exc)
+                                finally:
+                                    shutil.rmtree(dl_dir, ignore_errors=True)
+
+                            # Stage 2: Rolling Hy-MT3 waves (model stays resident across waves)
+                            translate_jobs = [job for job in self.jobs if job.phase == "source_ready"]
+                            if translate_jobs:
+                                hymt_waves = self._chunk(translate_jobs, wave_size)
+                                for w_idx, current_wave in enumerate(hymt_waves):
+                                    has_more_hymt = w_idx < len(hymt_waves) - 1
+                                    wave_label = f" (wave {w_idx + 1}/{len(hymt_waves)})" if len(hymt_waves) > 1 else ""
+                                    common.Log.step(
+                                        f"Phase 4/5: Colab Batch Translation ({self.args.model}, {len(current_wave)} subtitles){wave_label}"
+                                    )
+                                    t_tr = time.monotonic()
+                                    reupload_files: list[tuple[Path, str]] = []
+                                    translate_entries = []
+                                    for job in current_wave:
+                                        job.prepare_translation()
+                                        if job.job_id not in uploaded_source_jobs:
+                                            reupload_files.append((job.original, f"source/{job.job_id}.source.srt"))
+                                    re_metas = transport.upload_bundle(reupload_files) if reupload_files else {}
+                                    for job in current_wave:
+                                        src_rel = f"source/{job.job_id}.source.srt"
+                                        if src_rel in re_metas:
+                                            job.source_upload_meta = re_metas[src_rel]
+                                            uploaded_source_jobs.add(job.job_id)
+                                        meta = job.source_upload_meta or {}
+                                        translate_entries.append({
+                                            "job_id": job.job_id,
+                                            "name": job.inp.name,
+                                            "source_rel": meta.get("rel_path", src_rel),
+                                            "source_sha256": meta.get("sha256", job.source_hash),
+                                            "source_size": meta.get("size", job.original.stat().st_size),
+                                            "out_rel": f"out/{job.job_id}.translated.srt",
+                                            "translate_status_rel": f"status/{job.job_id}.translate.json",
+                                        })
+                                    manifest["stt_jobs"] = []
+                                    manifest["translate_jobs"] = translate_entries
+                                    transport.upload_bundle([], json_items=[(manifest, "manifest.json")])
+                                    metrics["transfer_seconds"] += time.monotonic() - t_tr
+
+                                    hymt_env = {
+                                        "AUTOSUB_BATCH_DIR": transport.remote_batch_dir,
+                                        "AUTOSUB_MANIFEST": transport.remote_path("manifest.json"),
+                                        "AUTOSUB_DRIVE_SYNC_TIMEOUT": sync_timeout,
+                                        "AUTOSUB_KEEP_HYMT": "1" if has_more_hymt else "0",
+                                    }
+                                    if hf_cache_dir:
+                                        hymt_env["AUTOSUB_HF_HOME"] = hf_cache_dir
+                                    if hf_token:
+                                        hymt_env["HF_TOKEN"] = hf_token
+
+                                    t_hm = time.monotonic()
+                                    try:
+                                        self.runner.exec_script(
+                                            session,
+                                            hymt_script,
+                                            env=hymt_env,
+                                            exec_timeout=float(getattr(self.args, "colab_translate_timeout_seconds", 0)),
+                                            idle_timeout=hymt_idle_timeout,
+                                        )
+                                    except ColabIdleTimeoutError:
+                                        metrics["hymt_seconds"] += time.monotonic() - t_hm
+                                        raise
+                                    except Exception as exc:
+                                        common.Log.warn(
+                                            f"Colab Hy-MT3 batch reported error (checking per-job statuses): {redact(exc)}"
+                                        )
+                                    metrics["hymt_seconds"] += time.monotonic() - t_hm
+                                    metrics["hymt_waves"] += 1
+
+                                    common.Log.step(f"Phase 5/5: Downloading & matching translated subtitles locally{wave_label}")
+                                    t_dl = time.monotonic()
+                                    dl_rels = []
+                                    for j in current_wave:
+                                        dl_rels.append(f"status/{j.job_id}.translate.json")
+                                        dl_rels.append(f"out/{j.job_id}.translated.srt")
+                                    dl_dir = self._scratch_root() / f"hymt_dl_{uuid.uuid4().hex}"
+                                    try:
+                                        fetched = transport.download_bundle(dl_rels, dl_dir, timeout=300)
+                                        metrics["transfer_seconds"] += time.monotonic() - t_dl
+                                        for j in current_wave:
+                                            st_path = fetched.get(f"status/{j.job_id}.translate.json")
+                                            st = json.loads(st_path.read_text(encoding="utf-8")) if st_path and st_path.is_file() else None
+                                            if not isinstance(st, dict) or st.get("status") != "ok":
+                                                err = (st or {}).get("error", "Colab Hy-MT3 did not produce a valid status")
+                                                j.fail(err)
+                                                continue
+                                            out_local = fetched.get(st.get("out_rel", f"out/{j.job_id}.translated.srt"))
+                                            if out_local is None or not out_local.is_file():
+                                                j.fail(f"Downloaded translated SRT missing: {st.get('out_rel')}")
+                                                continue
+                                            if st.get("sha256") and common.file_sha256(out_local) != st["sha256"]:
+                                                j.fail(f"SHA-256 mismatch on translated SRT: {st.get('out_rel')}")
+                                                continue
+                                            try:
+                                                j.start()
+                                                assert j.work_dir is not None
+                                                dl_tmp = j.work_dir / f"{j.job_id}.remote.translated.srt"
+                                                shutil.copy2(out_local, dl_tmp)
+                                                j.commit_output_from(dl_tmp)
+                                            except Exception as exc:
+                                                j.fail(exc)
+                                    finally:
+                                        shutil.rmtree(dl_dir, ignore_errors=True)
+
+                            if not getattr(self.args, "keep_remote", False):
+                                common.Log.info("Cleaning up intermediate files on Drive/Colab...")
+                                transport.cleanup_batch()
+                        break  # Finished cleanly without VM hang
+                    except ColabIdleTimeoutError as exc:
+                        if vm_attempt >= max_vm_restarts:
+                            common.Log.error(f"Colab 空闲超时且已达到最大自动重启次数 ({max_vm_restarts}): {exc}")
+                            for j in self.jobs:
+                                if j.phase not in TERMINAL_PHASES:
+                                    j.fail(exc)
+                            break
+                        common.Log.warn(f"坏节点已被停止 ({exc})，准备重新分配 VM...")
+            finally:
+                # Drain any leftover background extraction futures cleanly before exiting pool
+                if bg_futures:
+                    self._finish_extract_futures(bg_futures)
                 if not getattr(self.args, "keep_remote", False):
-                    common.Log.info("Cleaning up intermediate files on Drive/Colab...")
-                    transport.cleanup_batch()
-        finally:
-            if not getattr(self.args, "keep_remote", False):
-                # Ensure local staging cleanup runs even if Colab session setup failed
-                try:
-                    transport.cleanup_batch()
-                except Exception:
-                    pass
+                    try:
+                        transport.cleanup_batch()
+                    except Exception:
+                        pass
 
+        metrics["wall_seconds"] = round(time.monotonic() - run_t0, 2)
+        for key in ("extract_seconds", "transfer_seconds", "stt_seconds", "hymt_seconds"):
+            metrics[key] = round(metrics[key], 2)
         failed = self.initial_failures + sum(job.phase == "failed" for job in self.jobs)
         completed = self.initial_failures + sum(job.phase in TERMINAL_PHASES for job in self.jobs)
-        common.Log.info(f"Batch complete: total={len(self.jobs)}, completed={completed}, failed={failed}")
+        no_text = sum(job.phase == "no_text" for job in self.jobs)
+        metrics.update(completed=completed, failed=failed, no_text=no_text)
+        self._save_metrics(metrics)
+        common.Log.info(
+            f"Batch complete: total={len(self.jobs)}, completed={completed}, no_text={no_text}, failed={failed}, "
+            f"gpu={metrics['gpu_allocated'] or self.args.gpu}, waves=stt:{metrics['stt_waves']}/hymt:{metrics['hymt_waves']}, "
+            f"restarts={metrics['vm_restarts']}, wall={metrics['wall_seconds']}s"
+        )
         return 1 if failed or completed < len(self.jobs) else 0
 
 

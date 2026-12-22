@@ -188,6 +188,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Colab & transport
     ap.add_argument("--gpu", choices=GPU_CHOICES, default="L4", help="Colab accelerator (default: L4 for 24GB VRAM)")
+    ap.add_argument("--gpu_fallback", default="", help="comma-separated backup GPUs on 503 (e.g. A100,G4; T4 only if explicitly listed)")
+    ap.add_argument("--gpu_provision_retries", type=positive_int, default=2, help="allocation rounds over gpu + gpu_fallback chain")
     ap.add_argument("--high_mem", action="store_true", help="request Colab high-RAM runtime")
     ap.add_argument("--keep_session", action="store_true", help="do not stop Colab session on exit (debug)")
     ap.add_argument("--session_name", default="", help="explicit Colab session name")
@@ -196,6 +198,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hf_cache_dir", default="", help="optional Colab/Drive HF_HOME path for model weights")
     ap.add_argument("--colab_stt_timeout_seconds", type=non_negative_int, default=0)
     ap.add_argument("--colab_translate_timeout_seconds", type=non_negative_int, default=0)
+    ap.add_argument("--stt_idle_timeout_seconds", type=non_negative_int, default=480,
+                    help="kill hung STT exec if no output for N seconds (0 disables)")
+    ap.add_argument("--translate_idle_timeout_seconds", type=non_negative_int, default=900,
+                    help="kill hung Hy-MT3 exec if no output for N seconds (0 disables)")
+    ap.add_argument("--max_vm_restarts", type=non_negative_int, default=2,
+                    help="max fresh Colab VM restarts after idle-timeout hang")
+    ap.add_argument("--wave_size", type=non_negative_int, default=20,
+                    help="rolling wave size within a single Colab session (0 = single wave)")
+    ap.add_argument("--extract_workers", type=positive_int, choices=range(1, 9), default=3,
+                    help="parallel local FFmpeg audio extraction workers (1-8)")
 
     ap.add_argument("--transport", choices=TRANSPORT_CHOICES, default="drive", help="audio/subtitle transfer channel")
     ap.add_argument("--drive_backend", choices=DRIVE_BACKEND_CHOICES, default="auto")
@@ -287,6 +299,8 @@ def main(argv=None):
     # Coerce stringified numbers from DEFAULTS to parser target types
     for num_key in (
         "retries", "colab_stt_timeout_seconds", "colab_translate_timeout_seconds",
+        "gpu_provision_retries", "stt_idle_timeout_seconds", "translate_idle_timeout_seconds",
+        "max_vm_restarts", "wave_size", "extract_workers",
         "vad_speech_pad_ms", "hymt_batch", "hymt_context_window", "hymt_max_new_tokens",
         "batch", "translate_timeout_minutes", "audio_prefetch",
     ):

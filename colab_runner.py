@@ -6,6 +6,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,36 @@ from translation_config import redact
 
 class ColabConnectionLostError(RuntimeError):
     """Raised when google-colab-cli reports WebSocket 'Connection was lost.'."""
+
+
+class ColabIdleTimeoutError(RuntimeError):
+    """Raised when a streaming Colab command emits no output within `idle_timeout`."""
+
+
+_CAPACITY_ERROR_MARKERS = (
+    "503",
+    "service unavailable",
+    "temporarily unavailable",
+    "unavailable",
+    "capacity",
+    "no backend",
+    "cannot currently connect",
+)
+
+
+def parse_gpu_chain(primary: str, fallback_spec: str = "") -> list[str]:
+    """Return deduplicated uppercase GPU allocation order [primary, ...fallbacks]."""
+    chain: list[str] = []
+    for raw in [primary, *(fallback_spec or "").split(",")]:
+        item = str(raw or "").strip().upper()
+        if item and item not in chain:
+            chain.append(item)
+    return chain or ["L4"]
+
+
+def _is_capacity_error(exc: Exception) -> bool:
+    text = str(exc or "").lower()
+    return any(marker in text for marker in _CAPACITY_ERROR_MARKERS)
 
 
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
@@ -52,6 +83,7 @@ class ColabRunner:
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
         self._prefix: Optional[list[str]] = None
         self._uses_wsl: Optional[bool] = None
+        self.last_allocated_gpu: str = ""
 
     def resolve_prefix(self) -> tuple[list[str], bool]:
         if self._prefix is not None and self._uses_wsl is not None:
@@ -123,6 +155,7 @@ class ColabRunner:
         args: Sequence[str],
         *,
         timeout: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
         on_line: Optional[Callable[[str], None]] = None,
     ) -> str:
         cmd = self._build_cmd(*args)
@@ -138,10 +171,12 @@ class ColabRunner:
         )
         lines: list[str] = []
         conn_lost = threading.Event()
+        last_output = [time.monotonic()]
 
         def reader():
             assert proc.stdout is not None
             for raw in proc.stdout:
+                last_output[0] = time.monotonic()
                 line = redact(raw.rstrip("\r\n"))
                 lines.append(line)
                 if "RuntimeError: Connection was lost." in line:
@@ -154,10 +189,16 @@ class ColabRunner:
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
         deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+        idle_limit = idle_timeout if idle_timeout and idle_timeout > 0 else None
         try:
             while True:
-                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                slice_wait = 1.0 if remaining is None else min(1.0, remaining)
+                now = time.monotonic()
+                waits = [1.0]
+                if deadline is not None:
+                    waits.append(max(0.0, deadline - now))
+                if idle_limit is not None:
+                    waits.append(max(0.0, idle_limit - (now - last_output[0])))
+                slice_wait = min(waits)
                 try:
                     code = proc.wait(timeout=slice_wait)
                     break
@@ -171,7 +212,14 @@ class ColabRunner:
                         raise ColabConnectionLostError(
                             f"colab WebSocket 连接中断（已终止挂起进程）: {' '.join(args)}"
                         )
-                    if deadline is not None and time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if idle_limit is not None and (now - last_output[0]) >= idle_limit:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise ColabIdleTimeoutError(
+                            f"colab 空闲无输出超时 ({idle_limit:.0f}s): {' '.join(args)}"
+                        )
+                    if deadline is not None and now >= deadline:
                         proc.kill()
                         proc.wait(timeout=5)
                         raise RuntimeError(f"colab 命令超时 ({timeout}s): {' '.join(args)}")
@@ -213,6 +261,10 @@ class ColabRunner:
 
     def drivemount(self, session: str, mount_path: str = "/content/drive") -> None:
         cmd = self._build_cmd("drivemount", "-s", session, mount_path)
+        if not sys.stdin.isatty():
+            common.Log.warn(
+                "当前为非交互终端；若尚未完成 Colab Drive OAuth 授权，drivemount 可能会挂起。建议改用 --transport direct。"
+            )
         common.Log.info("正在挂载 Google Drive（如弹出授权提示，请按终端提示完成确认）...")
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
@@ -253,6 +305,7 @@ class ColabRunner:
         env: Optional[dict[str, str]] = None,
         exec_timeout: float = 0,
         wall_timeout: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
         on_line: Optional[Callable[[str], None]] = None,
         retries: int = 3,
     ) -> str:
@@ -263,7 +316,10 @@ class ColabRunner:
                 args.extend(["--env", f"{key}={value}"])
         for attempt in range(1, max(1, retries) + 1):
             try:
-                return self._run_streaming(args, timeout=wall_timeout, on_line=on_line)
+                stream_kwargs = {"timeout": wall_timeout, "on_line": on_line}
+                if idle_timeout is not None:
+                    stream_kwargs["idle_timeout"] = idle_timeout
+                return self._run_streaming(args, **stream_kwargs)
             except ColabConnectionLostError as exc:
                 if attempt >= retries:
                     raise
@@ -279,6 +335,7 @@ class ColabRunner:
         env: Optional[dict[str, str]] = None,
         exec_timeout: float = 0,
         wall_timeout: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
         on_line: Optional[Callable[[str], None]] = None,
     ) -> str:
         script = self.scratch_dir / f"exec_{uuid.uuid4().hex}.py"
@@ -290,6 +347,7 @@ class ColabRunner:
                 env=env,
                 exec_timeout=exec_timeout,
                 wall_timeout=wall_timeout,
+                idle_timeout=idle_timeout,
                 on_line=on_line,
             )
         finally:
@@ -302,10 +360,13 @@ def colab_session(
     session_name: str,
     *,
     gpu: str = "L4",
+    gpu_fallback: str | Sequence[str] = (),
+    provision_retries: int = 2,
+    provision_backoff: float = 20.0,
     high_mem: bool = False,
     keep_session: bool = False,
 ):
-    """Allocate a Colab session and guarantee `stop_session` unless keep_session=True."""
+    """Allocate a Colab session with optional GPU fallback chain and guaranteed `stop_session`."""
     created = False
     interrupted = {"flag": False}
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -315,15 +376,46 @@ def colab_session(
         interrupted["flag"] = True
         raise KeyboardInterrupt(f"Signal {signum} received")
 
+    fallback_spec = gpu_fallback if isinstance(gpu_fallback, str) else ",".join(gpu_fallback)
+    chain = parse_gpu_chain(gpu, fallback_spec)
+    rounds = max(1, int(provision_retries))
+
     try:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, _on_signal)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, _on_signal)
-        common.Log.step(f"Provisioning Colab VM (session={session_name}, gpu={gpu})")
-        runner.new_session(session_name, gpu=gpu, high_mem=high_mem)
-        created = True
-        common.Log.success(f"Colab session ready: {session_name}")
+        last_exc: Optional[Exception] = None
+        allocated = ""
+        for round_idx in range(1, rounds + 1):
+            for candidate in chain:
+                try:
+                    common.Log.step(f"Provisioning Colab VM (session={session_name}, gpu={candidate})")
+                    runner.new_session(session_name, gpu=candidate, high_mem=high_mem)
+                    created = True
+                    allocated = candidate
+                    runner.last_allocated_gpu = candidate
+                    common.Log.success(f"Colab session ready: {session_name}")
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_capacity_error(exc):
+                        raise
+                    common.Log.warn(f"GPU {candidate} 暂不可用/503：{redact(exc)}")
+            if created:
+                break
+            if round_idx < rounds:
+                wait_s = max(0.0, float(provision_backoff) * round_idx)
+                common.Log.warn(
+                    f"候选 GPU ({','.join(chain)}) 本轮均不可用；{wait_s:.0f}s 后重试 ({round_idx}/{rounds})..."
+                )
+                if wait_s > 0:
+                    time.sleep(wait_s)
+        if not created:
+            assert last_exc is not None
+            raise last_exc
+        if allocated != chain[0]:
+            common.Log.info(f"已自动切换至备用 GPU: {allocated}")
         yield session_name
     finally:
         if threading.current_thread() is threading.main_thread():

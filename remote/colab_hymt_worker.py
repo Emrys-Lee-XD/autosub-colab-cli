@@ -261,9 +261,9 @@ def ensure_hymt_dependencies(need_bnb: bool, backend: str = "transformers", mode
                 print(f"[colab-hymt] Constraints: {', '.join(constraint_lines)}", flush=True)
             installer = shutil.which("uv")
             if installer:
-                cmd = [installer, "pip", "install", "--system", "-q", *c_args, *need_install]
+                cmd = [installer, "pip", "install", "--system", *c_args, *need_install]
             else:
-                cmd = [sys.executable, "-m", "pip", "install", "-q", *c_args, *need_install]
+                cmd = [sys.executable, "-m", "pip", "install", *c_args, *need_install]
             subprocess.run(cmd, check=True)
         finally:
             if constraint_path is not None:
@@ -391,6 +391,31 @@ def unload_hymt(tokenizer=None, model=None):
     except Exception:
         pass
     print("[colab-hymt] Model unloaded and CUDA cache cleared.", flush=True)
+
+
+def unload_cached_hymt():
+    state = globals().pop("_AUTOSUB_HYMT_STATE", None)
+    if state is not None:
+        tok = state.pop("tokenizer", None)
+        mdl = state.pop("model", None)
+        state.clear()
+        del state
+        unload_hymt(tok, mdl)
+    else:
+        unload_hymt()
+
+
+def get_or_load_hymt_model(model_id: str, requested_quant: str, backend: str = "transformers"):
+    state = globals().get("_AUTOSUB_HYMT_STATE")
+    key = (model_id, requested_quant or "auto", backend or "transformers")
+    if isinstance(state, dict) and state.get("key") == key and state.get("model") is not None:
+        print(f"[colab-hymt] Reusing resident Hy-MT3 model {model_id} ({backend})", flush=True)
+        return state["tokenizer"], state["model"]
+    if state is not None:
+        unload_cached_hymt()
+    tokenizer, model = load_hymt_model(model_id, requested_quant, backend=backend)
+    globals()["_AUTOSUB_HYMT_STATE"] = {"key": key, "tokenizer": tokenizer, "model": model}
+    return tokenizer, model
 
 
 def _format_chat_prompt(tokenizer, prompt: str) -> str:
@@ -713,11 +738,18 @@ def translate_one_job(tokenizer, model, batch_dir: Path, job: dict, cfg: dict, s
 
 
 def main():
+    mode = os.environ.get("AUTOSUB_HYMT_MODE", "batch").strip()
+    if mode == "unload":
+        unload_cached_hymt()
+        return
+
     hf_home = os.environ.get("AUTOSUB_HF_HOME", "").strip()
     if hf_home:
         Path(hf_home).mkdir(parents=True, exist_ok=True)
         os.environ["HF_HOME"] = hf_home
         print(f"[colab-hymt] Using HF_HOME={hf_home}", flush=True)
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
     batch_dir = Path(os.environ["AUTOSUB_BATCH_DIR"])
     sync_timeout = float(os.environ.get("AUTOSUB_DRIVE_SYNC_TIMEOUT", "300"))
     manifest_path = Path(os.environ.get("AUTOSUB_MANIFEST", str(batch_dir / "manifest.json")))
@@ -730,10 +762,9 @@ def main():
         print("[colab-hymt] No translation jobs in manifest.", flush=True)
         return
 
-    tokenizer = model = None
     failures = 0
     try:
-        tokenizer, model = load_hymt_model(
+        tokenizer, model = get_or_load_hymt_model(
             cfg["model"],
             cfg.get("hymt_quantization", "auto"),
             backend=cfg.get("hymt_backend", "transformers"),
@@ -745,7 +776,8 @@ def main():
             if res["status"] == "error":
                 failures += 1
     finally:
-        unload_hymt(tokenizer, model)
+        if os.environ.get("AUTOSUB_KEEP_HYMT", "0") != "1":
+            unload_cached_hymt()
 
     if failures:
         sys.exit(1)

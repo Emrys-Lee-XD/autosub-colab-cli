@@ -181,6 +181,136 @@ class SchedulerTests(TestCase):
             self.assertEqual(scheduler2.run(), 0)
             self.assertEqual(events_order, [])
 
+    def test_batch_rolling_waves_single_session_and_idle_restart(self):
+        from colab_runner import ColabIdleTimeoutError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video_dir = root / "videos"
+            video_dir.mkdir()
+            videos = []
+            for idx in range(5):
+                vp = video_dir / f"v{idx}.mp4"
+                vp.write_bytes(f"vid-{idx}".encode())
+                videos.append(vp)
+
+            drive_root = root / "drive"
+            drive_root.mkdir()
+            args = _make_args(
+                video_dir,
+                translation_provider="colab_hymt",
+                model="tencent/Hy-MT3-7B",
+                source_language="ja",
+                target_language="zh-CN",
+                output_mode="bilingual",
+                drive_local_root=str(drive_root),
+                wave_size=2,
+                extract_workers=2,
+                max_vm_restarts=1,
+            )
+
+            stt_keep_flags = []
+            hymt_keep_flags = []
+            sessions_started = []
+            sessions_stopped = []
+            hung_once = {"done": False}
+
+            def fake_extract(video, out_dir, *, audio_format="flac", target_name="", **kw):
+                out = Path(out_dir) / (target_name or f"{Path(video).stem}.stt.{audio_format}")
+                out.write_bytes(b"opus-fake")
+                return out
+
+            class FakeRunner:
+                def __init__(self):
+                    self.last_allocated_gpu = "L4"
+
+                def new_session(self, session, **kw):
+                    sessions_started.append(session)
+
+                def stop_session(self, session):
+                    sessions_stopped.append(session)
+
+                def drivemount(self, session, mount_path="/content/drive"):
+                    pass
+
+                def exec_code(self, session, code, **kw):
+                    return ""
+
+                def exec_script(self, session, script_path, *, env=None, **kw):
+                    script_name = Path(script_path).name
+                    batch_local = drive_root / "autosub_colab_jobs" / scheduler.batch_id
+                    manifest = json.loads((batch_local / "manifest.json").read_text(encoding="utf-8"))
+                    if script_name == "colab_stt_worker.py":
+                        stt_keep_flags.append(env["AUTOSUB_KEEP_WHISPER"])
+                        if not hung_once["done"] and len(stt_keep_flags) == 2:
+                            hung_once["done"] = True
+                            raise ColabIdleTimeoutError("simulated CUDA12 hang")
+                        for entry in manifest["stt_jobs"]:
+                            src_srt = batch_local / entry["source_rel"]
+                            src_srt.parent.mkdir(parents=True, exist_ok=True)
+                            src_srt.write_text(f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n\n", encoding="utf-8")
+                            st = {
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "source_rel": entry["source_rel"],
+                                "sha256": common.file_sha256(src_srt),
+                                "size": src_srt.stat().st_size,
+                            }
+                            st_path = batch_local / entry["stt_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps(st), encoding="utf-8")
+                    elif script_name == "colab_hymt_worker.py":
+                        hymt_keep_flags.append(env["AUTOSUB_KEEP_HYMT"])
+                        for entry in manifest["translate_jobs"]:
+                            out_srt = batch_local / entry["out_rel"]
+                            out_srt.parent.mkdir(parents=True, exist_ok=True)
+                            out_srt.write_text(
+                                f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n{entry['name']}译文\n\n",
+                                encoding="utf-8",
+                            )
+                            st = {
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "out_rel": entry["out_rel"],
+                                "sha256": common.file_sha256(out_srt),
+                                "size": out_srt.stat().st_size,
+                            }
+                            st_path = batch_local / entry["translate_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps(st), encoding="utf-8")
+
+            runner = FakeRunner()
+            scheduler = BatchColabScheduler(
+                videos,
+                args,
+                Path(__file__).resolve().parent.parent,
+                video_dir / ".autosub_state.json",
+                video_dir / ".autosub_progress.jsonl",
+                video_dir / ".autosub_checkpoints",
+                runner=runner,
+                transport_factory=lambda a, r, bid: DriveMountTransport(bid, drive_root, sync_timeout=5),
+            )
+            with (
+                mock.patch("audio_extract.extract_audio", side_effect=fake_extract),
+                mock.patch("audio_extract.valid_audio", return_value=True),
+            ):
+                code = scheduler.run()
+
+            self.assertEqual(code, 0)
+            # 1 hang triggered 1 automatic VM restart -> 2 sessions total, both stopped
+            self.assertEqual(len(sessions_started), 2)
+            self.assertEqual(len(sessions_stopped), 2)
+            # All 5 videos produced final bilingual subtitles
+            for vp in videos:
+                self.assertTrue(output_path(vp, "zh-CN", "bilingual").is_file())
+            # Hy-MT3 ran in 3 waves (2, 2, 1) keeping model resident until final wave
+            self.assertEqual(hymt_keep_flags, ["1", "1", "0"])
+            # Metrics persisted cleanly
+            metrics = json.loads((video_dir / ".autosub_metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics["vm_restarts"], 1)
+            self.assertEqual(metrics["hymt_waves"], 3)
+            self.assertEqual(metrics["completed"], 5)
+
     def test_cloud_turbo_pipeline_and_srt_skip_colab(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

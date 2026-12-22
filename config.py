@@ -29,6 +29,8 @@ DEFAULTS = dict(
     retries="3",
     # Colab settings
     gpu="L4",
+    gpu_fallback="",
+    gpu_provision_retries="2",
     high_mem=False,
     keep_session=False,
     session_name="",
@@ -38,6 +40,11 @@ DEFAULTS = dict(
     colab_setup_timeout_seconds="900",
     colab_stt_timeout_seconds="0",
     colab_translate_timeout_seconds="0",
+    stt_idle_timeout_seconds="480",
+    translate_idle_timeout_seconds="900",
+    max_vm_restarts="2",
+    wave_size="20",
+    extract_workers="3",
     # Transport settings
     transport="drive",
     drive_backend="auto",
@@ -108,6 +115,12 @@ NUMBERS = {
     "colab_setup_timeout_seconds": (int, 30, "Colab 环境准备超时"),
     "colab_stt_timeout_seconds": (int, 0, "Colab 识别超时"),
     "colab_translate_timeout_seconds": (int, 0, "Colab 翻译超时"),
+    "gpu_provision_retries": (int, 1, "GPU 分配重试轮次"),
+    "stt_idle_timeout_seconds": (int, 0, "STT 空闲无输出超时"),
+    "translate_idle_timeout_seconds": (int, 0, "Hy-MT 空闲无输出超时"),
+    "max_vm_restarts": (int, 0, "坏节点自动重开上限"),
+    "wave_size": (int, 0, "单会话滚动分波大小"),
+    "extract_workers": (int, 1, "本地并发抽音频线程数"),
     "drive_sync_timeout": (float, 1, "Drive 同步超时"),
     "dedupe_window_seconds": (float, 0, "重复字幕时间窗口"),
     "vad_threshold": (float, 0, "VAD 人声阈值"),
@@ -159,6 +172,8 @@ def load_settings(path=SETTINGS_PATH):
                 raise ValueError(f"{label} 必须为有限数值且不小于 {minimum:g}。")
             if key == "vad_threshold" and parsed > 1.0:
                 raise ValueError(f"{label} 必须介于 0 和 1 之间。")
+            if key == "extract_workers" and parsed > 8:
+                raise ValueError(f"{label} 必须在 1 到 8 之间。")
         values[key] = item
     provider = values["translation_provider"]
     if provider == "gemini" and ("model" not in saved or values["model"] in LEGACY_DEFAULT_MODELS):

@@ -87,8 +87,15 @@ $env:GEMINI_API_KEY="your-key"
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--gpu` | `L4` | Colab GPU 类型：`L4` / `T4` / `A100` |
-| `--transport` | `drive` | 传输通道：`drive` / `direct` |
+| `--gpu` | `L4` | Colab GPU 类型：`L4` / `T4` / `A100` / `G4` / `H100` |
+| `--gpu_fallback` | `""` | 503 时的备用 GPU 链，如 `"A100,G4"`（仅显式写入 `T4` 才会降级） |
+| `--gpu_provision_retries` | `2` | GPU 分配重试轮次 |
+| `--wave_size` | `20` | 单会话滚动分波大小（`0` 为单波；每波即刻回传落盘） |
+| `--extract_workers` | `3` | 本地并发 FFmpeg 抽音频线程数（`1`–`8`，后台与 GPU 重叠） |
+| `--stt_idle_timeout_seconds` | `480` | STT 阶段无新输出看门狗超时（秒，`0` 关闭） |
+| `--translate_idle_timeout_seconds` | `900` | Hy-MT3 阶段无新输出看门狗超时（秒，`0` 关闭） |
+| `--max_vm_restarts` | `2` | 遇到坏节点空闲超时后的自动换机重试上限 |
+| `--transport` | `drive` | 传输通道：`drive` / `direct`（Direct 默认使用 Tar 打包与短路径防 `Errno 36`） |
 | `--audio_format` | `flac` | 提取音频格式：`flac` / `opus` / `wav` |
 | `--downmix` | `auto` | 5.1/7.1 中置人声混音：`auto` / `center` / `standard` |
 | `--whisper_model` | `large-v3` | `faster-whisper` 模型名称 |

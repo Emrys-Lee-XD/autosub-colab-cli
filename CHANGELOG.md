@@ -2,6 +2,20 @@
 
 All notable changes to `autosub-colab-cli` are documented in this file.
 
+## [v0.2.0] - 2026-12-22
+
+### Added
+- **Single-VM Rolling Waves & Background Extraction (`scheduler.py`)**: Added `--wave_size` (default `20`) and `--extract_workers` (default `3`). Audio extraction runs in parallel locally and overlaps in the background with Colab GPU STT, keeping both `faster-whisper` and `Hy-MT3-7B` resident across waves within a single session while committing subtitles locally after every wave.
+- **Direct Tar-Bundle Transfer (`transport.py`)**: Added `upload_bundle` and `download_bundle` to pack each wave's audio/SRTs/status files into a single uncompressed `.tar` (dramatically reducing WSL/Colab round-trips and WebSocket reconnects).
+- **Idle Watchdog & Auto-Recovery (`colab_runner.py`, `scheduler.py`)**: Added `ColabIdleTimeoutError` with `--stt_idle_timeout_seconds` (`480`), `--translate_idle_timeout_seconds` (`900`), and `--max_vm_restarts` (`2`) so hung nodes are killed and automatically replaced.
+- **GPU Fallback Chain (`colab_runner.py`)**: Added `--gpu_fallback` and `--gpu_provision_retries` (`2`) with backoff on `HTTP 503`; never silently downgrades to `T4` unless explicitly included in `--gpu_fallback`.
+- **Hy-MT3 Resident Caching & Metrics (`remote/colab_hymt_worker.py`, `scheduler.py`)**: Added `AUTOSUB_KEEP_HYMT=1` kernel caching (`get_or_load_hymt_model` / `unload_cached_hymt`), forwarded `HF_TOKEN` to STT worker, and persisted per-batch timing summaries to `.autosub_metrics.json`.
+
+### Fixed
+- **WSL `Errno 36` Long CJK Paths (`transport.py`)**: `DirectTransport.wait_and_download_file` always downloads into a short ASCII scratch file before atomically copying to the local target path via Python; removed redundant per-file `mkdir` RPCs.
+- **Remote Package Installs (`remote/colab_stt_worker.py`, `remote/colab_hymt_worker.py`)**: Combined missing `faster-whisper` + CUDA 12 runtime installs into a single non-silent call (streaming progress resets the idle watchdog) and removed redundant `av<19` downgrade constraint.
+- **Non-Interactive `drivemount` Warning (`colab_runner.py`)**: Emits a clear warning when invoked without a TTY.
+
 ## [v0.1.1] - 2026-12-16
 
 ### Fixed
