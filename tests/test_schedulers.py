@@ -420,3 +420,263 @@ class SchedulerTests(TestCase):
                 self.assertEqual(srt_sched.run(), 0)
             never_runner.new_session.assert_not_called()
             self.assertTrue(output_path(srt_only, "zh-CN", "bilingual").is_file())
+
+    def test_batch_resume_reuses_all_cached_audio_without_reextract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video_dir = root / "videos"
+            video_dir.mkdir()
+            videos = []
+            for idx in range(3):
+                vp = video_dir / f"c{idx}.mp4"
+                vp.write_bytes(f"cached-{idx}".encode())
+                videos.append(vp)
+
+            drive_root = root / "drive"
+            drive_root.mkdir()
+            args = _make_args(
+                video_dir,
+                translation_provider="colab_hymt",
+                model="tencent/Hy-MT3-7B",
+                source_language="ja",
+                target_language="zh-CN",
+                output_mode="bilingual",
+                drive_local_root=str(drive_root),
+                gpu_provision_retries=1,
+            )
+
+            extracted_names = []
+            active_sched = {"ref": None}
+
+            def fake_extract(video, out_dir, *, audio_format="flac", target_name="", **kw):
+                extracted_names.append(Path(video).name)
+                out = Path(out_dir) / (target_name or f"{Path(video).stem}.stt.{audio_format}")
+                out.write_bytes(b"opus-cached")
+                return out
+
+            class FakeRunner:
+                def __init__(self, fail_provision: bool):
+                    self.fail_provision = fail_provision
+                    self.last_allocated_gpu = "L4"
+
+                def new_session(self, session, **kw):
+                    if self.fail_provision:
+                        raise RuntimeError("503 Service Unavailable")
+
+                def stop_session(self, session):
+                    pass
+
+                def drivemount(self, session, mount_path="/content/drive"):
+                    pass
+
+                def exec_code(self, session, code, **kw):
+                    return ""
+
+                def exec_script(self, session, script_path, *, env=None, **kw):
+                    script_name = Path(script_path).name
+                    batch_local = drive_root / "autosub_colab_jobs" / active_sched["ref"].batch_id
+                    manifest = json.loads((batch_local / "manifest.json").read_text(encoding="utf-8"))
+                    if script_name == "colab_stt_worker.py":
+                        for entry in manifest["stt_jobs"]:
+                            src_srt = batch_local / entry["source_rel"]
+                            src_srt.parent.mkdir(parents=True, exist_ok=True)
+                            src_srt.write_text(f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n\n", encoding="utf-8")
+                            st_path = batch_local / entry["stt_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps({
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "source_rel": entry["source_rel"],
+                                "sha256": common.file_sha256(src_srt),
+                                "size": src_srt.stat().st_size,
+                            }), encoding="utf-8")
+                    elif script_name == "colab_hymt_worker.py":
+                        for entry in manifest["translate_jobs"]:
+                            out_srt = batch_local / entry["out_rel"]
+                            out_srt.parent.mkdir(parents=True, exist_ok=True)
+                            out_srt.write_text(
+                                f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n{entry['name']}译文\n\n",
+                                encoding="utf-8",
+                            )
+                            st_path = batch_local / entry["translate_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps({
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "out_rel": entry["out_rel"],
+                                "sha256": common.file_sha256(out_srt),
+                                "size": out_srt.stat().st_size,
+                            }), encoding="utf-8")
+
+            # Run 1: extracts all 3 videos, then fails provisioning with 503
+            sched1 = BatchColabScheduler(
+                videos,
+                args,
+                Path(__file__).resolve().parent.parent,
+                video_dir / ".autosub_state.json",
+                video_dir / ".autosub_progress.jsonl",
+                video_dir / ".autosub_checkpoints",
+                runner=FakeRunner(fail_provision=True),
+                transport_factory=lambda a, r, bid: DriveMountTransport(bid, drive_root, sync_timeout=5),
+            )
+            active_sched["ref"] = sched1
+            with (
+                mock.patch("audio_extract.extract_audio", side_effect=fake_extract),
+                mock.patch("audio_extract.valid_audio", return_value=True),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "503"):
+                    sched1.run()
+            self.assertEqual(sorted(extracted_names), ["c0.mp4", "c1.mp4", "c2.mp4"])
+
+            # Run 2: fresh scheduler must reuse all 3 cached audio files without re-extracting
+            extracted_names.clear()
+            sched2 = BatchColabScheduler(
+                videos,
+                args,
+                Path(__file__).resolve().parent.parent,
+                video_dir / ".autosub_state.json",
+                video_dir / ".autosub_progress.jsonl",
+                video_dir / ".autosub_checkpoints",
+                runner=FakeRunner(fail_provision=False),
+                transport_factory=lambda a, r, bid: DriveMountTransport(bid, drive_root, sync_timeout=5),
+            )
+            active_sched["ref"] = sched2
+            with (
+                mock.patch("audio_extract.extract_audio", side_effect=fake_extract),
+                mock.patch("audio_extract.valid_audio", return_value=True),
+            ):
+                code = sched2.run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(extracted_names, [])
+            for vp in videos:
+                self.assertTrue(output_path(vp, "zh-CN", "bilingual").is_file())
+
+    def test_batch_resume_mixed_cached_and_pending_across_waves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video_dir = root / "videos"
+            video_dir.mkdir()
+            videos = []
+            for idx in range(4):
+                vp = video_dir / f"m{idx}.mp4"
+                vp.write_bytes(f"mixed-{idx}".encode())
+                videos.append(vp)
+
+            drive_root = root / "drive"
+            drive_root.mkdir()
+            args = _make_args(
+                video_dir,
+                translation_provider="colab_hymt",
+                model="tencent/Hy-MT3-7B",
+                source_language="ja",
+                target_language="zh-CN",
+                output_mode="bilingual",
+                drive_local_root=str(drive_root),
+                wave_size=2,
+                extract_workers=2,
+            )
+
+            extracted_names = []
+
+            def fake_extract(video, out_dir, *, audio_format="flac", target_name="", **kw):
+                extracted_names.append(Path(video).name)
+                out = Path(out_dir) / (target_name or f"{Path(video).stem}.stt.{audio_format}")
+                out.write_bytes(b"opus-mixed")
+                return out
+
+            # Pre-cache v0 and v2 as audio_ready so Wave 1 = [cached, pending], Wave 2 = [cached, pending]
+            from job import ColabJob
+            from task_state import StateStore
+
+            state_path = video_dir / ".autosub_state.json"
+            store = StateStore(state_path, video_dir / ".autosub_progress.jsonl")
+            ckpt_dir = video_dir / ".autosub_checkpoints"
+            with (
+                mock.patch("audio_extract.extract_audio", side_effect=fake_extract),
+                mock.patch("audio_extract.valid_audio", return_value=True),
+            ):
+                for pre_vp in (videos[0], videos[2]):
+                    j = ColabJob(pre_vp, args, Path(__file__).resolve().parent.parent, store, ckpt_dir)
+                    j.start()
+                    fake_extract(pre_vp, j.work_dir, audio_format=j.audio_format, target_name=j.audio_file.name)
+                    common.atomic_write_json(
+                        j.audio_proof,
+                        dict(identity=j.audio_identity(), size=j.audio_file.stat().st_size),
+                    )
+                    j.commit_audio()
+
+            extracted_names.clear()
+
+            class FakeRunner:
+                def __init__(self):
+                    self.last_allocated_gpu = "L4"
+
+                def new_session(self, session, **kw):
+                    pass
+
+                def stop_session(self, session):
+                    pass
+
+                def drivemount(self, session, mount_path="/content/drive"):
+                    pass
+
+                def exec_code(self, session, code, **kw):
+                    return ""
+
+                def exec_script(self, session, script_path, *, env=None, **kw):
+                    script_name = Path(script_path).name
+                    batch_local = drive_root / "autosub_colab_jobs" / scheduler.batch_id
+                    manifest = json.loads((batch_local / "manifest.json").read_text(encoding="utf-8"))
+                    if script_name == "colab_stt_worker.py":
+                        for entry in manifest["stt_jobs"]:
+                            src_srt = batch_local / entry["source_rel"]
+                            src_srt.parent.mkdir(parents=True, exist_ok=True)
+                            src_srt.write_text(f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n\n", encoding="utf-8")
+                            st_path = batch_local / entry["stt_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps({
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "source_rel": entry["source_rel"],
+                                "sha256": common.file_sha256(src_srt),
+                                "size": src_srt.stat().st_size,
+                            }), encoding="utf-8")
+                    elif script_name == "colab_hymt_worker.py":
+                        for entry in manifest["translate_jobs"]:
+                            out_srt = batch_local / entry["out_rel"]
+                            out_srt.parent.mkdir(parents=True, exist_ok=True)
+                            out_srt.write_text(
+                                f"1\n00:00:00,000 --> 00:00:02,000\n{entry['name']}台词\n{entry['name']}译文\n\n",
+                                encoding="utf-8",
+                            )
+                            st_path = batch_local / entry["translate_status_rel"]
+                            st_path.parent.mkdir(parents=True, exist_ok=True)
+                            st_path.write_text(json.dumps({
+                                "status": "ok",
+                                "job_id": entry["job_id"],
+                                "out_rel": entry["out_rel"],
+                                "sha256": common.file_sha256(out_srt),
+                                "size": out_srt.stat().st_size,
+                            }), encoding="utf-8")
+
+            scheduler = BatchColabScheduler(
+                videos,
+                args,
+                Path(__file__).resolve().parent.parent,
+                state_path,
+                video_dir / ".autosub_progress.jsonl",
+                ckpt_dir,
+                runner=FakeRunner(),
+                transport_factory=lambda a, r, bid: DriveMountTransport(bid, drive_root, sync_timeout=5),
+            )
+            with (
+                mock.patch("audio_extract.extract_audio", side_effect=fake_extract),
+                mock.patch("audio_extract.valid_audio", return_value=True),
+            ):
+                code = scheduler.run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(sorted(extracted_names), ["m1.mp4", "m3.mp4"])
+            for vp in videos:
+                self.assertTrue(output_path(vp, "zh-CN", "bilingual").is_file())

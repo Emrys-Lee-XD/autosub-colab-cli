@@ -163,12 +163,14 @@ class BatchColabScheduler:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _begin_extract_wave(self, wave_jobs: list[ColabJob]) -> list[ColabJob]:
+    def _begin_extract_wave(self, wave_jobs: list[ColabJob]) -> tuple[list[ColabJob], list[ColabJob]]:
+        already_ready: list[ColabJob] = []
         to_run: list[ColabJob] = []
         for job in wave_jobs:
             try:
                 job.start()
                 if job.phase == "audio_ready":
+                    already_ready.append(job)
                     continue
                 if job.phase != "pending":
                     continue
@@ -180,7 +182,7 @@ class BatchColabScheduler:
             except Exception as exc:
                 job.fail(exc)
                 common.Log.error(f"Audio extraction prep failed ({job.inp.name}): {redact(exc)}")
-        return to_run
+        return already_ready, to_run
 
     @staticmethod
     def _extract_worker(job: ColabJob) -> Path:
@@ -288,12 +290,14 @@ class BatchColabScheduler:
         }
 
         def _extract_wave_submit(pool: ThreadPoolExecutor, wave_jobs: list[ColabJob]):
-            started_jobs = self._begin_extract_wave(wave_jobs)
+            reused_ready, started_jobs = self._begin_extract_wave(wave_jobs)
+            if reused_ready:
+                common.Log.info(f"Reusing {len(reused_ready)} cached local audio file(s).")
             futs: list[tuple[ColabJob, object]] = []
             for idx, job in enumerate(started_jobs, 1):
                 common.Log.info(f"[{idx}/{len(started_jobs)}] Extracting audio: {job.inp.name}")
                 futs.append((job, pool.submit(self._extract_worker, job)))
-            return futs
+            return reused_ready, futs
 
         # Phase 1: Extract Wave 1 (plus any already_audio jobs) before spinning up Colab
         t_ext0 = time.monotonic()
@@ -307,7 +311,8 @@ class BatchColabScheduler:
                     f"Phase 1/5: Local Audio Extraction "
                     f"({len(first_wave)} videos, wave 1/{len(pending_waves)}, workers={extract_workers})"
                 )
-                futs = _extract_wave_submit(extract_pool, first_wave)
+                reused, futs = _extract_wave_submit(extract_pool, first_wave)
+                first_ready.extend(reused)
                 first_ready.extend(self._finish_extract_futures(futs))
             metrics["extract_seconds"] += time.monotonic() - t_ext0
 
@@ -316,20 +321,21 @@ class BatchColabScheduler:
 
             # Build initial queue of STT waves; remaining pending_waves prefetch in background during STT
             ready_stt_waves: list[list[ColabJob]] = self._chunk(first_ready, wave_size)
+            bg_reused: list[ColabJob] = []
             bg_futures: list[tuple[ColabJob, object]] = []
             bg_pending_wave_idx = next_wave_idx
             uploaded_source_jobs: set[str] = set()
 
             def _kick_prefetch():
-                nonlocal bg_pending_wave_idx, bg_futures
-                if not bg_futures and bg_pending_wave_idx < len(pending_waves):
+                nonlocal bg_pending_wave_idx, bg_reused, bg_futures
+                if not bg_futures and not bg_reused and bg_pending_wave_idx < len(pending_waves):
                     w = pending_waves[bg_pending_wave_idx]
                     bg_pending_wave_idx += 1
                     common.Log.info(
                         f"Prefetching next audio wave in background ({len(w)} videos, "
                         f"wave {bg_pending_wave_idx}/{len(pending_waves)})..."
                     )
-                    bg_futures = _extract_wave_submit(extract_pool, w)
+                    bg_reused, bg_futures = _extract_wave_submit(extract_pool, w)
 
             transport = self.transport_factory(self.args, self.runner, self.batch_id)
             try:
@@ -385,6 +391,7 @@ class BatchColabScheduler:
                     if vm_attempt > 0:
                         metrics["vm_restarts"] += 1
                         uploaded_source_jobs.clear()
+                        bg_reused.clear()
                         wave1_staged = False
                         common.Log.warn(
                             f"检测到 Colab 节点异常卡死，自动重开新实例恢复 ({vm_attempt}/{max_vm_restarts})..."
@@ -409,12 +416,15 @@ class BatchColabScheduler:
 
                             # Stage 1: Rolling STT waves (Whisper stays resident across waves)
                             wave_num = 0
-                            while ready_stt_waves or bg_futures or bg_pending_wave_idx < len(pending_waves):
+                            while ready_stt_waves or bg_reused or bg_futures or bg_pending_wave_idx < len(pending_waves):
                                 if not ready_stt_waves:
-                                    if bg_futures:
+                                    if bg_reused or bg_futures:
                                         t_ew = time.monotonic()
-                                        more_ready = self._finish_extract_futures(bg_futures)
-                                        bg_futures = []
+                                        more_ready = list(bg_reused)
+                                        bg_reused = []
+                                        if bg_futures:
+                                            more_ready.extend(self._finish_extract_futures(bg_futures))
+                                            bg_futures = []
                                         metrics["extract_seconds"] += time.monotonic() - t_ew
                                         if more_ready:
                                             ready_stt_waves.extend(self._chunk(more_ready, wave_size))
@@ -422,8 +432,9 @@ class BatchColabScheduler:
                                         w = pending_waves[bg_pending_wave_idx]
                                         bg_pending_wave_idx += 1
                                         t_ew = time.monotonic()
-                                        futs = _extract_wave_submit(extract_pool, w)
-                                        more_ready = self._finish_extract_futures(futs)
+                                        reused, futs = _extract_wave_submit(extract_pool, w)
+                                        more_ready = list(reused)
+                                        more_ready.extend(self._finish_extract_futures(futs))
                                         metrics["extract_seconds"] += time.monotonic() - t_ew
                                         if more_ready:
                                             ready_stt_waves.extend(self._chunk(more_ready, wave_size))
@@ -434,7 +445,7 @@ class BatchColabScheduler:
                                 wave_num += 1
                                 _kick_prefetch()
 
-                                has_more_stt = bool(ready_stt_waves or bg_futures or bg_pending_wave_idx < len(pending_waves))
+                                has_more_stt = bool(ready_stt_waves or bg_reused or bg_futures or bg_pending_wave_idx < len(pending_waves))
                                 # Upload audio & manifest for waves after the initially staged wave
                                 if wave_num == 1 and wave1_staged:
                                     pass
